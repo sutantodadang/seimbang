@@ -4,3 +4,4 @@ bench-out/
 zig-pkg/
 __pycache__/
 *.log
+/docs/superpowers/

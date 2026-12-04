@@ -30,6 +30,12 @@ Implemented in this revision:
 The Kubernetes Gateway API controller remains open.
 Encoded separators stay literal, so `%2F` never widens a prefix match.
 
+## License
+
+TheBalancer is licensed under the [GNU Affero General Public License v3.0](LICENSE)
+(`AGPL-3.0-only`). Third-party dependencies retain their own licenses. See the
+[protocol dependency notes](docs/protocol-dependencies.md).
+
 ## Build and test
 
 ```sh
