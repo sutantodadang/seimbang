@@ -1,0 +1,22 @@
+[Unit]
+Description=TheBalancer HTTP reverse proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/thebalancer serve --config /etc/thebalancer/config.json
+User=thebalancer
+Group=thebalancer
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=65536
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build test
+      - run: zig build test-proxy
+      - run: bash tests/release_smoke.sh
+      - run: bash tests/tls_interop.sh
+      - run: zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
+      - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build -Doptimize=ReleaseSafe
+      - run: bash tests/soak.sh --proxy zig-out/bin/thebalancer --duration 60
+  cross-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe

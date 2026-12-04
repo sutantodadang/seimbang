@@ -1,0 +1,13 @@
+# syntax=docker/dockerfile:1
+FROM zig:0.17.1 AS build
+WORKDIR /src
+COPY build.zig build.zig.zon ./
+COPY src ./src
+RUN zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe --prefix /out
+
+FROM scratch
+COPY --from=build /out/bin/thebalancer /thebalancer
+USER 65534:65534
+EXPOSE 8080 9000
+ENTRYPOINT ["/thebalancer"]
+CMD ["serve", "--config", "/etc/thebalancer/config.json"]

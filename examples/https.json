@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "listeners": [{
+    "name": "web",
+    "address": "127.0.0.1:8443",
+    "certificates": [{ "cert_file": "certs/localhost.pem", "key_file": "certs/localhost.key" }]
+  }],
+  "routes": [{ "listener": "web", "backends": [{ "group": "origin" }] }],
+  "backend_groups": [{
+    "name": "origin",
+    "protocol": "http1",
+    "endpoints": ["localhost:8081"]
+  }],
+  "control": { "socket": "127.0.0.1:9091" }
+}
