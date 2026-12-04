@@ -3,7 +3,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-proxy="${1:-$root/zig-out/bin/thebalancer}"
+proxy="${1:-$root/zig-out/bin/seimbang}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -39,7 +39,7 @@ sleep 1
 
 curl -fsS -H 'Host: localhost' http://127.0.0.1:18080/ | grep -q origin-a
 curl -fsS http://127.0.0.1:18090/readyz | grep -q ready
-curl -fsS http://127.0.0.1:18090/metrics | grep -q thebalancer_requests_total
+curl -fsS http://127.0.0.1:18090/metrics | grep -q seimbang_requests_total
 "$proxy" status --socket 127.0.0.1:18091 | grep -q '"ok":true'
 "$proxy" reload --socket 127.0.0.1:18091 | grep -q '"ok":true'
 "$proxy" shutdown --socket 127.0.0.1:18091 >/dev/null

@@ -1,13 +1,13 @@
 [Unit]
-Description=TheBalancer HTTP reverse proxy
+Description=Seimbang HTTP reverse proxy
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/thebalancer serve --config /etc/thebalancer/config.json
-User=thebalancer
-Group=thebalancer
+ExecStart=/usr/local/bin/seimbang serve --config /etc/seimbang/config.json
+User=seimbang
+Group=seimbang
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

@@ -16,7 +16,7 @@ import threading
 import time
 
 
-BODY = b"thebalancer soak\n"
+BODY = b"seimbang soak\n"
 
 
 class Origin(http.server.BaseHTTPRequestHandler):

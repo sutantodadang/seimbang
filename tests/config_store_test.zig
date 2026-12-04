@@ -1,8 +1,8 @@
 //! Atomic generation application: duplicates, stale updates, rejection, rollback.
 const std = @import("std");
-const thebalancer = @import("thebalancer");
-const config = thebalancer.config;
-const snapshots = thebalancer.config_store;
+const seimbang = @import("seimbang");
+const config = seimbang.config;
+const snapshots = seimbang.config_store;
 
 const allocator = std.testing.allocator;
 const io = std.testing.io;

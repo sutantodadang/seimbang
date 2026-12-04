@@ -7,7 +7,7 @@ pub fn build(b: *std.Build) void {
     const filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this text");
     const filters: []const []const u8 = if (filter) |f| &.{f} else &.{};
 
-    const mod = b.addModule("thebalancer", .{
+    const mod = b.addModule("seimbang", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
     });
@@ -25,13 +25,13 @@ pub fn build(b: *std.Build) void {
     }
 
     const exe = b.addExecutable(.{
-        .name = "thebalancer",
+        .name = "seimbang",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "thebalancer", .module = mod },
+                .{ .name = "seimbang", .module = mod },
             },
         }),
     });
@@ -204,7 +204,7 @@ fn addModuleTest(
     const test_mod = b.createModule(.{
         .root_source_file = b.path(path),
         .target = target,
-        .imports = &.{.{ .name = "thebalancer", .module = mod }},
+        .imports = &.{.{ .name = "seimbang", .module = mod }},
     });
     const t = b.addTest(.{ .root_module = test_mod, .filters = filters });
     if (test_step) |s| s.dependOn(&b.addRunArtifact(t).step);

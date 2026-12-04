@@ -68,36 +68,36 @@ pub fn writeMetrics(w: *Io.Writer, state: *State) !void {
     const s = state.counters.snapshot();
     const status = state.store.status();
     try w.writeAll(
-        \\# HELP thebalancer_requests_total HTTP requests handled.
-        \\# TYPE thebalancer_requests_total counter
-        \\# HELP thebalancer_responses_total Responses by status class.
-        \\# TYPE thebalancer_responses_total counter
-        \\# HELP thebalancer_connections_total Accepted client connections.
-        \\# TYPE thebalancer_connections_total counter
-        \\# HELP thebalancer_active_connections Client connections currently open.
-        \\# TYPE thebalancer_active_connections gauge
-        \\# HELP thebalancer_upstream_failures_total Upstream connect or response failures.
-        \\# TYPE thebalancer_upstream_failures_total counter
-        \\# HELP thebalancer_config_generation Active configuration generation.
-        \\# TYPE thebalancer_config_generation gauge
-        \\# HELP thebalancer_config_rejections_total Rejected configuration updates.
-        \\# TYPE thebalancer_config_rejections_total counter
-        \\# HELP thebalancer_ready Whether the proxy can serve its active generation.
-        \\# TYPE thebalancer_ready gauge
+        \\# HELP seimbang_requests_total HTTP requests handled.
+        \\# TYPE seimbang_requests_total counter
+        \\# HELP seimbang_responses_total Responses by status class.
+        \\# TYPE seimbang_responses_total counter
+        \\# HELP seimbang_connections_total Accepted client connections.
+        \\# TYPE seimbang_connections_total counter
+        \\# HELP seimbang_active_connections Client connections currently open.
+        \\# TYPE seimbang_active_connections gauge
+        \\# HELP seimbang_upstream_failures_total Upstream connect or response failures.
+        \\# TYPE seimbang_upstream_failures_total counter
+        \\# HELP seimbang_config_generation Active configuration generation.
+        \\# TYPE seimbang_config_generation gauge
+        \\# HELP seimbang_config_rejections_total Rejected configuration updates.
+        \\# TYPE seimbang_config_rejections_total counter
+        \\# HELP seimbang_ready Whether the proxy can serve its active generation.
+        \\# TYPE seimbang_ready gauge
         \\
     );
-    try w.print("thebalancer_requests_total {d}\n", .{s.requests_total});
-    try w.print("thebalancer_responses_total{{class=\"2xx\"}} {d}\n", .{s.responses_2xx});
-    try w.print("thebalancer_responses_total{{class=\"3xx\"}} {d}\n", .{s.responses_3xx});
-    try w.print("thebalancer_responses_total{{class=\"4xx\"}} {d}\n", .{s.responses_4xx});
-    try w.print("thebalancer_responses_total{{class=\"5xx\"}} {d}\n", .{s.responses_5xx});
-    try w.print("thebalancer_connections_total {d}\n", .{s.accepted_connections});
-    try w.print("thebalancer_connections_refused_total {d}\n", .{s.refused_connections});
-    try w.print("thebalancer_active_connections {d}\n", .{s.active_connections});
-    try w.print("thebalancer_upstream_failures_total {d}\n", .{s.upstream_failures});
-    try w.print("thebalancer_config_generation {d}\n", .{status.active_generation});
-    try w.print("thebalancer_config_rejections_total {d}\n", .{s.config_rejections});
-    try w.print("thebalancer_ready {d}\n", .{@intFromBool(state.ready.load(.acquire))});
+    try w.print("seimbang_requests_total {d}\n", .{s.requests_total});
+    try w.print("seimbang_responses_total{{class=\"2xx\"}} {d}\n", .{s.responses_2xx});
+    try w.print("seimbang_responses_total{{class=\"3xx\"}} {d}\n", .{s.responses_3xx});
+    try w.print("seimbang_responses_total{{class=\"4xx\"}} {d}\n", .{s.responses_4xx});
+    try w.print("seimbang_responses_total{{class=\"5xx\"}} {d}\n", .{s.responses_5xx});
+    try w.print("seimbang_connections_total {d}\n", .{s.accepted_connections});
+    try w.print("seimbang_connections_refused_total {d}\n", .{s.refused_connections});
+    try w.print("seimbang_active_connections {d}\n", .{s.active_connections});
+    try w.print("seimbang_upstream_failures_total {d}\n", .{s.upstream_failures});
+    try w.print("seimbang_config_generation {d}\n", .{status.active_generation});
+    try w.print("seimbang_config_rejections_total {d}\n", .{s.config_rejections});
+    try w.print("seimbang_ready {d}\n", .{@intFromBool(state.ready.load(.acquire))});
 }
 
 pub fn writeStatus(w: *Io.Writer, state: *State) !void {
@@ -173,7 +173,7 @@ pub fn writeJsonString(w: *Io.Writer, value: []const u8) !void {
 pub const dashboard_html =
     \\<!doctype html>
     \\<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    \\<title>TheBalancer</title><style>
+    \\<title>Seimbang</title><style>
     \\body{font:16px/1.5 system-ui,sans-serif;margin:0;background:#0f1115;color:#e6e8ee}
     \\main{max-width:56rem;margin:0 auto;padding:1.5rem}
     \\h1{font-size:1.4rem;margin:0 0 1rem}h2{font-size:1rem;margin:1.5rem 0 .5rem;color:#9aa3b2}
@@ -183,7 +183,7 @@ pub const dashboard_html =
     \\table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:.4rem;border-bottom:1px solid #262b36}
     \\:focus-visible{outline:2px solid #7aa2ff;outline-offset:2px}
     \\</style></head><body><main>
-    \\<h1>TheBalancer</h1>
+    \\<h1>Seimbang</h1>
     \\<div class="row"><div class="card">State <strong id="ready" class="muted">loading</strong></div>
     \\<div class="card">Generation <strong id="generation">-</strong></div>
     \\<div class="card">Active connections <strong id="active">-</strong></div></div>

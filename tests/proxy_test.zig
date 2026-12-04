@@ -2,8 +2,8 @@
 const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
-const thebalancer = @import("thebalancer");
-const http1 = thebalancer.http1;
+const seimbang = @import("seimbang");
+const http1 = seimbang.http1;
 
 const allocator = std.heap.page_allocator;
 const io = std.testing.io;
@@ -11,7 +11,7 @@ const timeout: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(5),
 const short_timeout: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(300), .clock = .awake } };
 
 fn exePath() []const u8 {
-    return if (@import("builtin").os.tag == .windows) "zig-out/bin/thebalancer.exe" else "zig-out/bin/thebalancer";
+    return if (@import("builtin").os.tag == .windows) "zig-out/bin/seimbang.exe" else "zig-out/bin/seimbang";
 }
 
 fn freePort() !u16 {
@@ -23,7 +23,7 @@ fn freePort() !u16 {
 }
 
 fn connectTo(address: net.IpAddress) !net.Stream {
-    return thebalancer.netutil.connect(allocator, io, address, 5000);
+    return seimbang.netutil.connect(allocator, io, address, 5000);
 }
 
 fn writeFile(path: []const u8, data: []const u8) !void {
@@ -621,7 +621,7 @@ test "health transition recovers without restarting" {
     const origin = try Origin.startOn(.fixed, dead_port);
     defer origin.stop();
     try std.testing.expect(harness.control_port != 0);
-    Io.sleep(io, Io.Duration.fromMilliseconds(thebalancer.health.passive_cooldown_ns / std.time.ns_per_ms + 100), .awake) catch {};
+    Io.sleep(io, Io.Duration.fromMilliseconds(seimbang.health.passive_cooldown_ns / std.time.ns_per_ms + 100), .awake) catch {};
 
     const recovered = try request(port, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     defer allocator.free(recovered);
@@ -711,7 +711,7 @@ test "public listener excludes admin endpoints and metrics stay bounded" {
     defer allocator.free(not_admin);
     // Admin endpoints exist only on the admin listener; a public /metrics is
     // ordinary application traffic.
-    try std.testing.expect(std.mem.indexOf(u8, not_admin, "thebalancer_requests_total") == null);
+    try std.testing.expect(std.mem.indexOf(u8, not_admin, "seimbang_requests_total") == null);
     try std.testing.expect(std.mem.indexOf(u8, not_admin, "origin-a") != null);
 
     const live = try request(admin_port, "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -729,7 +729,7 @@ test "public listener excludes admin endpoints and metrics stay bounded" {
     }
     const metrics = try request(admin_port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     defer allocator.free(metrics);
-    try std.testing.expect(std.mem.indexOf(u8, metrics, "thebalancer_requests_total") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metrics, "seimbang_requests_total") != null);
     try std.testing.expect(std.mem.indexOf(u8, metrics, "/distinct/0") == null);
 
     const status = try request(admin_port, "GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");

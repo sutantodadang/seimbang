@@ -161,7 +161,7 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
     try listeners.concurrent(io, probeLoop, .{&ctx});
     ready.store(true, .release);
     if (control) |*listener| try listeners.concurrent(io, controlLoopThread, .{ listener, &ctx });
-    std.log.info("thebalancer serving generation 1 on {d} listener(s)", .{bound.items.len});
+    std.log.info("Seimbang serving generation 1 on {d} listener(s)", .{bound.items.len});
 
     shutdown_sem.wait(io) catch {};
     ctx.running.store(false, .release);
@@ -173,7 +173,7 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
         Io.sleep(io, Io.Duration.fromMilliseconds(20), .awake) catch {};
     }
     ctx.clients.cancel(io);
-    std.log.info("thebalancer stopped", .{});
+    std.log.info("Seimbang stopped", .{});
 }
 
 fn loadConfig(gpa: std.mem.Allocator, io: Io, path: []const u8) !config.Config {

@@ -1,9 +1,9 @@
 //! Route table and selection behavior through the public module surface.
 const std = @import("std");
-const thebalancer = @import("thebalancer");
-const config = thebalancer.config;
-const route = thebalancer.route;
-const health = thebalancer.health;
+const seimbang = @import("seimbang");
+const config = seimbang.config;
+const route = seimbang.route;
+const health = seimbang.health;
 
 fn build(allocator: std.mem.Allocator, text: []const u8) !struct {
     cfg: config.Config,

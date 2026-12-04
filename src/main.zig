@@ -1,7 +1,7 @@
-//! TheBalancer standalone command line.
+//! seimbang standalone command line.
 const std = @import("std");
 const Io = std.Io;
-const thebalancer = @import("thebalancer");
+const seimbang = @import("seimbang");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -18,16 +18,16 @@ pub fn main(init: std.process.Init) !void {
         const path = try flagValue(args, "--config");
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
         defer gpa.free(bytes);
-        var cfg = try thebalancer.config.parse(gpa, bytes);
+        var cfg = try seimbang.config.parse(gpa, bytes);
         defer cfg.deinit();
-        var certs = try thebalancer.tls.Material.prepare(gpa, io, &cfg);
+        var certs = try seimbang.tls.Material.prepare(gpa, io, &cfg);
         defer certs.deinit();
         std.debug.print("configuration ok: {d} listener(s), {d} route(s), {d} backend group(s)\n", .{
             cfg.listeners.len, cfg.routes.len, cfg.groups.len,
         });
     } else if (std.mem.eql(u8, command, "serve")) {
         const path = try flagValue(args, "--config");
-        try thebalancer.proxy.serve(init, .{ .config_path = path });
+        try seimbang.proxy.serve(init, .{ .config_path = path });
     } else if (std.mem.eql(u8, command, "reload")) {
         const socket = try flagValue(args, "--socket");
         try control(io, gpa, socket, "reload");
@@ -46,11 +46,11 @@ pub fn main(init: std.process.Init) !void {
 fn usage() void {
     std.debug.print(
         \\usage:
-        \\  thebalancer check --config FILE
-        \\  thebalancer serve --config FILE
-        \\  thebalancer reload --socket FILE
-        \\  thebalancer status --socket FILE
-        \\  thebalancer shutdown --socket FILE
+        \\  seimbang check --config FILE
+        \\  seimbang serve --config FILE
+        \\  seimbang reload --socket FILE
+        \\  seimbang status --socket FILE
+        \\  seimbang shutdown --socket FILE
         \\
     , .{});
 }
@@ -90,10 +90,10 @@ fn control(io: Io, gpa: std.mem.Allocator, socket: []const u8, command: []const 
 
 fn connectControl(io: Io, gpa: std.mem.Allocator, socket: []const u8) !Io.net.Stream {
     if (std.mem.indexOfScalar(u8, socket, ':') != null) {
-        var hp = try thebalancer.config.parseHostPort(socket);
+        var hp = try seimbang.config.parseHostPort(socket);
         if (std.ascii.eqlIgnoreCase(hp.host, "localhost")) hp.host = "127.0.0.1";
         const address = try Io.net.IpAddress.parse(hp.host, hp.port);
-        return thebalancer.netutil.connect(gpa, io, address, 5000) catch |err| switch (err) {
+        return seimbang.netutil.connect(gpa, io, address, 5000) catch |err| switch (err) {
             error.Timeout => return error.ControlTimeout,
             else => return error.ControlConnectFailed,
         };

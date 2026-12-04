@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-python3 - "${1:-zig-out/bin/thebalancer}" <<'PY'
+python3 - "${1:-zig-out/bin/seimbang}" <<'PY'
 import contextlib
 import hashlib
 import http.server

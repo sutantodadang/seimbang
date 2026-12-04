@@ -12,7 +12,7 @@ Both runs exited through the control socket. The harness samples `/proc` about e
 ```sh
 zig build -Doptimize=ReleaseSafe
 mkdir -p bench-out
-bash tests/soak.sh --proxy zig-out/bin/thebalancer --duration 60 | tee bench-out/loopback.jsonl
+bash tests/soak.sh --proxy zig-out/bin/seimbang --duration 60 | tee bench-out/loopback.jsonl
 ```
 
 These are single-run, closed-loop HTTP/1.1 measurements on a shared host. Repeated equal-offered-load comparisons, separate origin and load hosts, TLS and multiplexed workloads, and the 24-hour production soak remain open.
@@ -23,8 +23,8 @@ The reactor regression runs 32 keep-alive clients and caps the observed proxy OS
 
 ```sh
 python -m pip install -r tests/interop-requirements.txt
-bash tests/soak.sh --proxy zig-out/bin/thebalancer --clients 32 --duration 6 --max-threads 8
-python tests/soak_release.py --proxy zig-out/bin/thebalancer --duration 86400
+bash tests/soak.sh --proxy zig-out/bin/seimbang --clients 32 --duration 6 --max-threads 8
+python tests/soak_release.py --proxy zig-out/bin/seimbang --duration 86400
 ```
 
 The 24-hour run defaults to four requests per second per unary or HTTP worker, messages every quarter-second on the bidirectional stream, and churn every five minutes. Its JSON lines include a `passed` event only after the full duration and successful shutdown.

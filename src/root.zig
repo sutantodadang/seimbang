@@ -1,4 +1,4 @@
-//! Public module surface for TheBalancer.
+//! Public module surface for seimbang.
 const std = @import("std");
 
 pub const config = @import("config.zig");

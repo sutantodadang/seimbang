@@ -1,4 +1,4 @@
-# TheBalancer
+# Seimbang
 
 A small, resource-bounded reverse proxy written in Zig 0.17.1. It serves HTTP/1.1
 traffic, matches routes by host and path, balances weighted backend groups, and
@@ -32,14 +32,14 @@ Encoded separators stay literal, so `%2F` never widens a prefix match.
 
 ## License
 
-TheBalancer is licensed under the [GNU Affero General Public License v3.0](LICENSE)
+Seimbang is licensed under the [GNU Affero General Public License v3.0](LICENSE)
 (`AGPL-3.0-only`). Third-party dependencies retain their own licenses. See the
 [protocol dependency notes](docs/protocol-dependencies.md).
 
 ## Build and test
 
 ```sh
-zig build                      # debug binary at zig-out/bin/thebalancer
+zig build                      # debug binary at zig-out/bin/seimbang
 zig build test                 # unit tests
 zig build test-proxy           # black-box tests against the built binary
 zig build -Doptimize=ReleaseSafe
@@ -72,9 +72,9 @@ Python dependencies in a virtual environment.
 
 ```sh
 python -m pip install -r tests/interop-requirements.txt
-python tests/http2_interop.py zig-out/bin/thebalancer
-python tests/grpc_interop.py zig-out/bin/thebalancer
-python tests/soak_release.py --proxy zig-out/bin/thebalancer --duration 86400
+python tests/http2_interop.py zig-out/bin/seimbang
+python tests/grpc_interop.py zig-out/bin/seimbang
+python tests/soak_release.py --proxy zig-out/bin/seimbang --duration 86400
 ```
 
 ## Configuration
@@ -148,11 +148,11 @@ See [the gRPC example](examples/grpc.json).
 ## CLI
 
 ```sh
-thebalancer check --config examples/http.json
-thebalancer serve --config examples/http.json
-thebalancer reload --socket 127.0.0.1:9001
-thebalancer status --socket 127.0.0.1:9001
-thebalancer shutdown --socket 127.0.0.1:9001
+seimbang check --config examples/http.json
+seimbang serve --config examples/http.json
+seimbang reload --socket 127.0.0.1:9001
+seimbang status --socket 127.0.0.1:9001
+seimbang shutdown --socket 127.0.0.1:9001
 ```
 
 Reload re-reads the configured file and applies it as the next generation.

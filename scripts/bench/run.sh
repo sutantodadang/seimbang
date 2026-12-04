@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible load runs against a target. Requires a separate load generator.
-#   scripts/bench/run.sh --target thebalancer --scenario http1-keepalive --output bench-out
+#   scripts/bench/run.sh --target seimbang --scenario http1-keepalive --output bench-out
 set -euo pipefail
 
 target=""

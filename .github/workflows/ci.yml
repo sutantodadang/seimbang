@@ -20,8 +20,8 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install -r tests/interop-requirements.txt
-      - run: python tests/http2_interop.py zig-out/bin/thebalancer
-      - run: python tests/grpc_interop.py zig-out/bin/thebalancer
+      - run: python tests/http2_interop.py zig-out/bin/seimbang
+      - run: python tests/grpc_interop.py zig-out/bin/seimbang
       - run: zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
       - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
   soak:
@@ -33,12 +33,12 @@ jobs:
         with:
           version: 0.17.1
       - run: zig build -Doptimize=ReleaseSafe
-      - run: bash tests/soak.sh --proxy zig-out/bin/thebalancer --duration 60
+      - run: bash tests/soak.sh --proxy zig-out/bin/seimbang --duration 60
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
       - run: python -m pip install -r tests/interop-requirements.txt
-      - run: python tests/soak_release.py --proxy zig-out/bin/thebalancer --duration 30 --churn-interval 8
+      - run: python tests/soak_release.py --proxy zig-out/bin/seimbang --duration 30 --churn-interval 8
   cross-compile:
     runs-on: ubuntu-latest
     steps:
