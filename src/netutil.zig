@@ -19,13 +19,15 @@ pub fn connectHost(
     name: []const u8,
     port: u16,
     timeout_ms: u32,
+    evented: bool,
 ) ConnectError!net.Stream {
     if (net.IpAddress.parse(name, port)) |address| {
-        return connect(allocator, io, address, timeout_ms);
+        return dial(allocator, io, address, timeout_ms, evented);
     } else |_| {}
 
     const host = net.HostName.init(name) catch return error.ConnectFailed;
-    var results: [16]net.HostName.LookupResult = undefined;
+    // ZIO can publish 64 records for each address family and one CNAME.
+    var results: [129]net.HostName.LookupResult = undefined;
     var queue: Io.Queue(net.HostName.LookupResult) = .init(&results);
     host.lookup(io, &queue, .{ .port = port }) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
@@ -39,13 +41,25 @@ pub fn connectHost(
             .canonical_name => continue,
         };
         const remaining = remainingMs(io, deadline) orelse return error.Timeout;
-        return connect(allocator, io, address, remaining) catch |err| switch (err) {
+        return dial(allocator, io, address, remaining, evented) catch |err| switch (err) {
             error.ConnectFailed => continue,
             else => return err,
         };
     } else |err| return switch (err) {
         error.Closed => error.ConnectFailed,
         error.Canceled => error.Canceled,
+    };
+}
+
+fn dial(allocator: std.mem.Allocator, io: Io, address: net.IpAddress, timeout_ms: u32, evented: bool) ConnectError!net.Stream {
+    if (!evented) return connect(allocator, io, address, timeout_ms);
+    return address.connect(io, .{
+        .mode = .stream,
+        .timeout = .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(timeout_ms), .clock = .awake } },
+    }) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.Timeout => error.Timeout,
+        else => error.ConnectFailed,
     };
 }
 
@@ -158,7 +172,7 @@ test "hostname resolves and connects to an IPv4 loopback listener" {
     const address = try net.IpAddress.parse("127.0.0.1", 0);
     var listener = try address.listen(io, .{ .kernel_backlog = 1 });
     defer listener.deinit(io);
-    const client = try connectHost(std.testing.allocator, io, "localhost", listener.socket.address.getPort(), 1000);
+    const client = try connectHost(std.testing.allocator, io, "localhost", listener.socket.address.getPort(), 1000, false);
     defer client.close(io);
     const server = try listener.accept(io);
     defer server.close(io);

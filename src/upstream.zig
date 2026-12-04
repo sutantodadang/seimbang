@@ -261,13 +261,14 @@ pub fn dial(
     endpoint: config.Endpoint,
     timeout_ms: u32,
     policy: ?tls.UpstreamPolicy,
+    evented: bool,
 ) !*Connection {
-    const stream = try netutil.connectHost(allocator, io, endpoint.host, endpoint.port, timeout_ms);
+    const stream = try netutil.connectHost(allocator, io, endpoint.host, endpoint.port, timeout_ms, evented);
     errdefer stream.close(io);
     netutil.disableNagle(stream);
     const conn = try allocator.create(Connection);
     errdefer allocator.destroy(conn);
     conn.* = .{ .conn = http1.Conn.init(io, stream) };
-    if (policy) |p| conn.conn.transport = try tls.Transport.connect(allocator, io, stream, p.roots, p.name, http1.timeoutMs(timeout_ms));
+    if (policy) |p| conn.conn.transport = try tls.Transport.connect(allocator, io, stream, p, http1.timeoutMs(timeout_ms));
     return conn;
 }

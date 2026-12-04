@@ -10,6 +10,7 @@ pub const CertificateBinding = struct {
 };
 
 pub const Listener = struct {
+    h2c: bool = false,
     name: []const u8,
     host: []const u8,
     port: u16,
@@ -24,6 +25,7 @@ pub const Endpoint = struct {
 pub const Health = struct {
     path: []const u8 = "/",
     interval_ms: u32 = 0,
+    grpc_service: []const u8 = "",
 };
 
 pub const BackendGroup = struct {
@@ -47,6 +49,8 @@ pub const Route = struct {
     /// Lowercased, without a port. "*" matches every request host.
     host: []const u8,
     path_prefix: []const u8,
+    grpc_service: ?[]const u8 = null,
+    grpc_method: ?[]const u8 = null,
     backends: []const WeightedGroup,
 };
 
@@ -175,15 +179,17 @@ pub fn lastError() []const u8 {
     return diag_buffer[0..diag_len];
 }
 
-const ListenerView = struct { name: []const u8, address: []const u8, certificates: []const CertificateBinding = &.{} };
+const ListenerView = struct { name: []const u8, address: []const u8, certificates: []const CertificateBinding = &.{}, h2c: bool = false };
 const BackendRefView = struct { group: []const u8, weight: u32 = 1 };
 const RouteView = struct {
     listener: []const u8,
     host: ?[]const u8 = null,
     path_prefix: []const u8 = "/",
+    grpc_service: ?[]const u8 = null,
+    grpc_method: ?[]const u8 = null,
     backends: []const BackendRefView,
 };
-const HealthView = struct { path: []const u8 = "/", interval_ms: u32 = 0 };
+const HealthView = struct { path: []const u8 = "/", interval_ms: u32 = 0, grpc_service: []const u8 = "" };
 const GroupView = struct {
     name: []const u8,
     protocol: []const u8 = "http1",
@@ -281,6 +287,10 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
             diag("listeners[{d}].certificates requires a default first and at most 32 entries", .{i});
             return error.InvalidConfig;
         }
+        if (lv.h2c and lv.certificates.len != 0) {
+            diag("listeners[{d}].h2c requires a cleartext listener", .{i});
+            return error.InvalidConfig;
+        }
         for (lv.certificates, 0..) |binding, j| {
             if (binding.cert_file.len == 0 or binding.key_file.len == 0) {
                 diag("listeners[{d}].certificates[{d}] requires a PEM certificate and key", .{ i, j });
@@ -307,6 +317,7 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
             .host = try lowerDup(a, hp.host),
             .port = hp.port,
             .certificates = lv.certificates,
+            .h2c = lv.h2c,
         };
     }
 
@@ -380,7 +391,7 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
             .name = try a.dupe(u8, gv.name),
             .protocol = protocol,
             .endpoints = endpoints,
-            .health = .{ .path = try a.dupe(u8, gv.health.path), .interval_ms = gv.health.interval_ms },
+            .health = .{ .path = try a.dupe(u8, gv.health.path), .interval_ms = gv.health.interval_ms, .grpc_service = gv.health.grpc_service },
             .server_name = gv.server_name,
             .ca_file = gv.ca_file,
         };
@@ -440,11 +451,19 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
             diag("routes[{d}].backends all have weight 0", .{i});
             return error.InvalidConfig;
         }
+        if (rv.grpc_service) |service| {
+            if (!validGrpcName(service, true)) return error.InvalidConfig;
+        }
+        if (rv.grpc_method) |method| {
+            if (rv.grpc_service == null or !validGrpcName(method, false)) return error.InvalidConfig;
+        }
         routes[i] = .{
             .listener = try a.dupe(u8, rv.listener),
             .listener_index = listener_index.?,
             .host = try lowerDup(a, host_value),
             .path_prefix = try a.dupe(u8, rv.path_prefix),
+            .grpc_service = if (rv.grpc_service) |s| try a.dupe(u8, s) else null,
+            .grpc_method = if (rv.grpc_method) |m| try a.dupe(u8, m) else null,
             .backends = backends,
         };
     }
@@ -454,6 +473,7 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
             if (prev.listener_index != r.listener_index) continue;
             if (!std.mem.eql(u8, prev.host, r.host)) continue;
             if (!std.mem.eql(u8, prev.path_prefix, r.path_prefix)) continue;
+            if (!sameName(prev.grpc_service, r.grpc_service) or !sameName(prev.grpc_method, r.grpc_method)) continue;
             diag("routes[{d}] duplicates route {d} for the same listener, host, and path_prefix", .{ i, i });
             return error.InvalidConfig;
         }
@@ -511,6 +531,21 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
         .control = control,
         .workers = view.workers,
     };
+}
+
+fn validGrpcName(name: []const u8, allow_dots: bool) bool {
+    if (name.len == 0 or name.len > 255) return false;
+    var parts = std.mem.splitScalar(u8, name, '.');
+    while (parts.next()) |part| {
+        if (part.len == 0 or !(std.ascii.isAlphabetic(part[0]) or part[0] == '_')) return false;
+        for (part[1..]) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+        if (!allow_dots and parts.index != null) return false;
+    }
+    return true;
+}
+
+fn sameName(a: ?[]const u8, b: ?[]const u8) bool {
+    return if (a) |x| if (b) |y| std.mem.eql(u8, x, y) else false else b == null;
 }
 
 fn lowerDup(a: std.mem.Allocator, s: []const u8) ![]const u8 {

@@ -204,6 +204,7 @@ fn sameStartupSettings(a: *const config.Config, b: *const config.Config) bool {
         if (!std.mem.eql(u8, x.name, y.name)) return false;
         if (!std.mem.eql(u8, x.host, y.host)) return false;
         if (x.port != y.port) return false;
+        if (x.h2c != y.h2c) return false;
         if ((x.certificates.len == 0) != (y.certificates.len == 0)) return false;
     }
     return true;

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "listeners": [{ "name": "rpc", "address": "127.0.0.1:8082", "h2c": true }],
+  "routes": [{
+    "listener": "rpc",
+    "grpc_service": "example.Echo",
+    "backends": [{ "group": "echo" }]
+  }],
+  "backend_groups": [{
+    "name": "echo",
+    "protocol": "h2c",
+    "endpoints": ["127.0.0.1:50051"]
+  }],
+  "control": { "socket": "127.0.0.1:9091" }
+}

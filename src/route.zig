@@ -49,6 +49,8 @@ pub const RouteTable = struct {
         const b_wild = isWildcard(b.host);
         if (a_wild != b_wild) return a_wild;
         if (a_wild and a.host.len != b.host.len) return a.host.len < b.host.len;
+        if ((a.grpc_service == null) != (b.grpc_service == null)) return a.grpc_service == null;
+        if ((a.grpc_method == null) != (b.grpc_method == null)) return a.grpc_method == null;
         if (a.path_prefix.len != b.path_prefix.len) return a.path_prefix.len < b.path_prefix.len;
         return false;
     }
@@ -59,6 +61,8 @@ pub const RouteTable = struct {
             if (route.listener_index != listener_index) continue;
             if (!hostMatches(route.host, key.host)) continue;
             if (!pathMatches(route.path_prefix, key.path)) continue;
+            if (route.grpc_service) |service| if (!std.mem.eql(u8, service, key.service orelse continue)) continue;
+            if (route.grpc_method) |method| if (!std.mem.eql(u8, method, key.method orelse continue)) continue;
             return route_id;
         }
         return null;

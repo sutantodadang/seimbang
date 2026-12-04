@@ -24,12 +24,13 @@ pub fn probeHttp(
     path: []const u8,
     timeout_ms: u32,
     policy: ?tls.UpstreamPolicy,
+    evented: bool,
 ) bool {
-    const stream = netutil.connectHost(allocator, io, host, port, @min(timeout_ms, 5_000)) catch return false;
+    const stream = netutil.connectHost(allocator, io, host, port, @min(timeout_ms, 5_000), evented) catch return false;
     var conn = http1.Conn.init(io, stream);
     defer conn.close();
     const timeout: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(timeout_ms), .clock = .awake } };
-    if (policy) |p| conn.transport = tls.Transport.connect(allocator, io, stream, p.roots, p.name, timeout) catch return false;
+    if (policy) |p| conn.transport = tls.Transport.connect(allocator, io, stream, p, timeout) catch return false;
     conn.writeFmt(timeout, "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{ path, host }) catch return false;
     const response = conn.readResponse(timeout) catch return false;
     return response.status >= 200 and response.status < 400;

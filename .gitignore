@@ -2,4 +2,5 @@
 zig-out/
 bench-out/
 zig-pkg/
+__pycache__/
 *.log

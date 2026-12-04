@@ -13,6 +13,7 @@ const Pair = if (supported) engine.config.CertKeyPair else void;
 pub const UpstreamPolicy = struct {
     roots: Bundle,
     name: []const u8,
+    h2: bool = false,
 };
 
 const Binding = struct { host: ?[]const u8, key_pair: Pair };
@@ -109,11 +110,23 @@ fn validatePair(io: Io, pair: *const Pair, host: ?[]const u8) !void {
 
 const ServerSelection = struct {
     entries: []Binding,
+    h2: bool = false,
 
     fn certificate(ctx: ?*anyopaque, hostname: []const u8) ?*Pair {
         const self: *ServerSelection = @ptrCast(@alignCast(ctx.?));
         for (self.entries[1..]) |*entry| {
             if (std.ascii.eqlIgnoreCase(entry.host.?, hostname)) return &entry.key_pair;
+        }
+        return null;
+    }
+
+    fn alpn(ctx: ?*anyopaque, _: []const u8, offered: []const []const u8) ?[]const u8 {
+        const self: *ServerSelection = @ptrCast(@alignCast(ctx.?));
+        for ([_][]const u8{ "h2", "http/1.1" }) |protocol| {
+            for (offered) |name| if (std.mem.eql(u8, name, protocol)) {
+                self.h2 = std.mem.eql(u8, protocol, "h2");
+                return protocol;
+            };
         }
         return null;
     }
@@ -129,6 +142,7 @@ pub const Transport = struct {
     plain_pos: usize = 0,
     plain_end: usize = 0,
     closed: bool = false,
+    negotiated_h2: bool = false,
     records: if (supported) engine.nonblock.Connection else void,
     crypto_lock: Io.Mutex = .init,
 
@@ -143,26 +157,37 @@ pub const Transport = struct {
             .auth = &selection.entries[0].key_pair,
             .sni_callback = ServerSelection.certificate,
             .sni_callback_ctx = &selection,
-            // shortcut: use the HTTP/1.1 fallback until the provider supports interoperable ALPN in both TLS versions.
+            .alpn_callback = ServerSelection.alpn,
+            .alpn_callback_ctx = &selection,
+            // The provider's preference retry can request a group the peer never offered.
+            .send_hello_retry_for_preferred_group = false,
         });
         try output.writer.flush();
         transport.records = .init(connected.cipher);
+        transport.negotiated_h2 = selection.h2;
         return transport;
     }
 
-    pub fn connect(allocator: Allocator, io: Io, socket: Stream, roots: Bundle, host: []const u8, timeout: Io.Timeout) !*Transport {
+    pub fn connect(allocator: Allocator, io: Io, socket: Stream, policy: UpstreamPolicy, timeout: Io.Timeout) !*Transport {
         if (!supported) return error.UnsupportedTlsPlatform;
         const transport = try init(allocator, io, socket, timeout);
         errdefer allocator.destroy(transport);
         var output = SocketWriter.init(io, socket, transport.raw.timeout);
         output.writer.buffer = &output.buffer;
+        const protocol: []const u8 = if (policy.h2) "h2" else "http/1.1";
+        var diagnostic: engine.config.Client.Diagnostic = .{};
         const connected = try engine.client(&transport.raw.reader, &output.writer, .{
-            .root_ca = roots,
-            .host = host,
-            .alpn_protocols = &.{"http/1.1"},
+            .root_ca = policy.roots,
+            .host = policy.name,
+            .alpn_protocols = &.{protocol},
+            .diagnostic = &diagnostic,
         });
         try output.writer.flush();
+        if (diagnostic.alpn_protocol) |selected| {
+            if (!std.mem.eql(u8, selected, protocol)) return error.AlpnMismatch;
+        } else if (policy.h2) return error.AlpnMismatch;
         transport.records = .init(connected.cipher);
+        transport.negotiated_h2 = policy.h2;
         return transport;
     }
 

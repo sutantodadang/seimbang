@@ -3,11 +3,16 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const builtin = @import("builtin");
+const linux = builtin.os.tag == .linux;
+const zio = if (linux) @import("zio") else void;
 const config = @import("config.zig");
 const config_store = @import("config_store.zig");
 const route = @import("route.zig");
 const health = @import("health.zig");
 const http1 = @import("http1.zig");
+const http2 = if (linux) @import("http2.zig") else struct {};
+const grpc = if (linux) @import("grpc.zig") else struct {};
+const http2_http1 = if (linux) @import("http2_http1.zig") else struct {};
 const netutil = @import("netutil.zig");
 const upstream = @import("upstream.zig");
 const tls = @import("tls.zig");
@@ -35,13 +40,19 @@ const Ctx = struct {
     header_timeout_ms: u32,
     bound: []const admin.BoundListener,
     shutdown: *Io.Semaphore,
+    draining: Io.Event = .unset,
 };
 
 pub fn serve(init: std.process.Init, options: ServeOptions) !void {
-    const io = init.io;
     const gpa = init.gpa;
 
-    var cfg = try loadConfig(gpa, io, options.config_path);
+    var cfg = try loadConfig(gpa, init.io, options.config_path);
+    const runtime = if (linux) zio.Runtime.init(gpa, .{ .executors = .exact(@intCast(cfg.workers)) }) catch |err| {
+        cfg.deinit();
+        return err;
+    } else {};
+    defer if (linux) runtime.deinit();
+    const io = if (linux) runtime.io() else init.io;
     const snap = config_store.Snapshot.create(gpa, io, cfg, 1) catch |err| {
         cfg.deinit();
         return err;
@@ -68,6 +79,7 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
     }
 
     for (snap.config.listeners) |listener| {
+        if (!linux and listener.h2c) return error.UnsupportedHttp2Platform;
         const address = net.IpAddress.parse(listener.host, listener.port) catch {
             std.log.err("listener {s}: unsupported address {s}", .{ listener.name, listener.host });
             return error.InvalidListenAddress;
@@ -132,7 +144,6 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
     defer if (control) |*c| c.deinit(io);
 
     const worker_count = snap.config.workers;
-    const probes = hasActiveProbes(&snap.config);
     var listeners: Io.Group = .init;
     defer {
         ready.store(false, .release);
@@ -147,7 +158,7 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
         }
     }
     if (admin_server) |*server| try listeners.concurrent(io, adminLoopThread, .{ io, server, &admin_state, &ctx });
-    if (probes) try listeners.concurrent(io, probeLoop, .{&ctx});
+    try listeners.concurrent(io, probeLoop, .{&ctx});
     ready.store(true, .release);
     if (control) |*listener| try listeners.concurrent(io, controlLoopThread, .{ listener, &ctx });
     std.log.info("thebalancer serving generation 1 on {d} listener(s)", .{bound.items.len});
@@ -155,6 +166,7 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
     shutdown_sem.wait(io) catch {};
     ctx.running.store(false, .release);
     ready.store(false, .release);
+    ctx.draining.set(io);
     listeners.cancel(io);
     var waited_ms: u64 = 0;
     while (ctx.active_connections.load(.acquire) > 0 and waited_ms < 3000) : (waited_ms += 20) {
@@ -168,13 +180,6 @@ fn loadConfig(gpa: std.mem.Allocator, io: Io, path: []const u8) !config.Config {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
     defer gpa.free(bytes);
     return config.parse(gpa, bytes);
-}
-
-fn hasActiveProbes(cfg: *const config.Config) bool {
-    for (cfg.groups) |group| {
-        if (group.health.interval_ms != 0) return true;
-    }
-    return false;
 }
 
 /// Bounded standalone active health checks. One thread probes endpoints that
@@ -193,18 +198,25 @@ fn probeLoop(ctx: *Ctx) void {
         }
         if (interval_ms == 0) {
             ctx.store.release(snap);
-            return;
+            Io.sleep(io, Io.Duration.fromSeconds(1), .awake) catch return;
+            continue;
         }
         for (snap.config.groups, 0..) |group, gi| {
             if (group.health.interval_ms == 0) continue;
-            if (group.protocol == .h2c or group.protocol == .h2_tls) continue;
+            const h2_origin = group.protocol == .h2c or group.protocol == .h2_tls;
+            if (h2_origin and !linux) continue;
             for (group.endpoints, 0..) |endpoint, ei| {
                 if (!ctx.running.load(.acquire)) break;
                 const policy: ?tls.UpstreamPolicy = if (snap.tls_material.roots[gi]) |roots| .{
                     .roots = roots,
                     .name = group.server_name orelse endpoint.host,
+                    .h2 = group.protocol == .h2_tls,
                 } else null;
-                if (health.probeHttp(ctx.allocator, io, endpoint.host, endpoint.port, group.health.path, interval_ms, policy)) {
+                const healthy = if (linux and h2_origin)
+                    probeGrpc(ctx, endpoint, group.health.grpc_service, interval_ms, policy)
+                else
+                    health.probeHttp(ctx.allocator, io, endpoint.host, endpoint.port, group.health.path, interval_ms, policy, linux);
+                if (healthy) {
                     snap.registry.setConfigured(gi, ei, true);
                     snap.registry.markSuccess(gi, ei);
                 } else {
@@ -216,6 +228,17 @@ fn probeLoop(ctx: *Ctx) void {
         ctx.store.release(snap);
         Io.sleep(io, Io.Duration.fromMilliseconds(interval_ms), .awake) catch return;
     }
+}
+
+fn probeGrpc(ctx: *Ctx, endpoint: config.Endpoint, service: []const u8, interval_ms: u32, policy: ?tls.UpstreamPolicy) bool {
+    const timeout_ms = @min(interval_ms, 5000);
+    const connection = upstream.dial(ctx.allocator, ctx.io, endpoint, timeout_ms, policy, true) catch return false;
+    defer {
+        connection.conn.close();
+        ctx.allocator.destroy(connection);
+    }
+    const authority = if (policy) |p| p.name else endpoint.host;
+    return grpc.checkHealth(ctx.allocator, &connection.conn, authority, service, timeout_ms) catch false;
 }
 
 fn listenerLoop(ctx: *Ctx, server: *net.Server, listener_index: usize) void {
@@ -295,12 +318,21 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
         const remaining = ctx.active_connections.fetchSub(1, .monotonic) - 1;
         _ = ctx.counters.active_connections.store(remaining, .monotonic);
     }
+    var h2_mode = false;
+    var idle_ms = ctx.header_timeout_ms;
     {
         const snap = ctx.store.acquire();
         defer ctx.store.release(snap);
+        h2_mode = snap.config.listeners[listener_index].h2c;
+        idle_ms = snap.config.limits.stream_idle_timeout_ms;
         if (snap.config.listeners[listener_index].certificates.len != 0) {
             client.transport = tls.Transport.accept(ctx.allocator, io, stream, &snap.tls_material, listener_index, ms(snap.config.limits.header_timeout_ms)) catch return;
+            h2_mode = client.transport.?.negotiated_h2;
         }
+    }
+    if (linux and h2_mode) {
+        serveHttp2(ctx, listener_index, &client, idle_ms) catch {};
+        return;
     }
     var selection = route.SelectionState.init(ctx.allocator, ctx.group_count) catch return;
     defer selection.deinit(ctx.allocator);
@@ -376,7 +408,7 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
                 continue;
             },
             .dial => {
-                maybe_conn = upstream.dial(ctx.allocator, io, endpoint, limits.connect_timeout_ms, policy) catch |err| {
+                maybe_conn = upstream.dial(ctx.allocator, io, endpoint, limits.connect_timeout_ms, policy, linux) catch |err| {
                     ctx.pools.dialFailed(key);
                     snap.registry.markFailure(ref.group, ref.endpoint, nowNs(io));
                     _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
@@ -456,6 +488,175 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
     }
 }
 
+const H2Routes = struct {
+    ctx: *Ctx,
+    listener: usize,
+    selection: route.SelectionState,
+    selection_lock: Io.Mutex = .init,
+
+    fn select(self: *H2Routes, snap: *config_store.Snapshot, id: route.RouteId) !route.Selection {
+        const io = self.ctx.io;
+        try self.selection_lock.lock(io);
+        defer self.selection_lock.unlock(io);
+        try self.selection.bind(self.ctx.allocator, snap.generation, snap.config.groups.len);
+        const sample = nowNs(io);
+        snap.registry.tick(sample);
+        return route.select(&self.selection, snap.config.groups, snap.config.routes[id].backends, &snap.registry, sample);
+    }
+
+    fn handle(raw: *anyopaque, client: *http2.Stream) !void {
+        const self: *H2Routes = @ptrCast(@alignCast(raw));
+        const ctx = self.ctx;
+        const io = ctx.io;
+        const first = (try client.receiveHeaders(ms(ctx.header_timeout_ms))) orelse return;
+        ctx.counters.onRequest();
+        const fields = first.fields;
+        const native = grpc.isGrpc(grpc.header(fields, "content-type") orelse "");
+        const method = grpc.header(fields, ":method") orelse "";
+        const authority = grpc.header(fields, ":authority") orelse grpc.header(fields, "host") orelse "";
+        const target = grpc.header(fields, ":path") orelse "";
+        const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+        var host_buf: [256]u8 = undefined;
+        const host = normalizeHost(authority, &host_buf) orelse return self.respond(client, native, 400, .invalid_argument);
+        if (!http1.isToken(method) or path.len == 0 or path[0] != '/' or !route.validPathEncoding(path) or std.mem.indexOfAny(u8, target, " \t\r\n") != null) {
+            return self.respond(client, native, 400, .invalid_argument);
+        }
+        var request: route.RequestKey = .{ .host = host, .path = path };
+        var deadline_at: ?Io.Clock.Timestamp = null;
+        if (native) {
+            var rpc = std.mem.splitScalar(u8, path[1..], '/');
+            const service = rpc.next() orelse return self.respond(client, true, 400, .invalid_argument);
+            const procedure = rpc.next() orelse return self.respond(client, true, 400, .invalid_argument);
+            if (!std.mem.eql(u8, method, "POST") or service.len == 0 or procedure.len == 0 or rpc.next() != null) {
+                return self.respond(client, true, 400, .invalid_argument);
+            }
+            request.service = service;
+            request.method = procedure;
+            if (grpc.header(fields, "grpc-timeout")) |value| {
+                deadline_at = grpc.deadline(value, client.opened_ns) catch return self.respond(client, true, 400, .invalid_argument);
+            }
+        }
+        if (!ctx.running.load(.acquire)) return self.respond(client, native, 503, .unavailable);
+
+        const snap = ctx.store.acquire();
+        var pinned = true;
+        defer if (pinned) ctx.store.release(snap);
+        const limits = snap.config.limits;
+        const id = snap.table.match(self.listener, request) orelse return self.respond(client, native, 404, .unimplemented);
+        const ref = switch (self.select(snap, id) catch return self.respond(client, native, 503, .resource_exhausted)) {
+            .endpoint => |endpoint| endpoint,
+            .unavailable => return self.respond(client, native, 503, .unavailable),
+        };
+        const group = snap.config.groups[ref.group];
+        const protocol = group.protocol;
+        const h2_upstream = protocol == .h2c or protocol == .h2_tls;
+        if (native and !h2_upstream) return self.respond(client, true, 502, .unavailable);
+        const endpoint = group.endpoints[ref.endpoint];
+        const policy: ?tls.UpstreamPolicy = if (snap.tls_material.roots[ref.group]) |roots| .{
+            .roots = roots,
+            .name = group.server_name orelse endpoint.host,
+            .h2 = protocol == .h2_tls,
+        } else null;
+        var key = upstream.keyFor(group.name, endpoint);
+        if (h2_upstream) key.endpoint = std.hash.Wyhash.hash(key.endpoint, "h2");
+        if (policy != null) key.endpoint = std.hash.Wyhash.hash(key.endpoint, std.mem.asBytes(&snap.generation));
+
+        var connect_ms = limits.connect_timeout_ms;
+        if (deadline_at) |at| {
+            const remaining = at.raw.nanoseconds - Io.Timestamp.now(io, .awake).nanoseconds;
+            if (remaining <= 0) return self.respond(client, true, 504, .deadline_exceeded);
+            connect_ms = @intCast(@min(connect_ms, @divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+        }
+        if (client.isCanceled()) return;
+        const origin = switch (ctx.pools.acquire(key)) {
+            .connection => |pooled| pooled,
+            .capacity => return self.respond(client, native, 503, .resource_exhausted),
+            .dial => dialHttp2(ctx, client, endpoint, connect_ms, policy) catch |err| {
+                ctx.pools.dialFailed(key);
+                if (err == error.Canceled or client.isCanceled()) return;
+                snap.registry.markFailure(ref.group, ref.endpoint, nowNs(io));
+                _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
+                if (err == error.Timeout and deadline_at != null) return self.respond(client, true, 504, .deadline_exceeded);
+                return self.respond(client, native, if (err == error.Timeout) 504 else 502, .unavailable);
+            },
+        };
+        defer ctx.pools.release(key, origin, false);
+        if (client.isCanceled()) return;
+        snap.registry.markSuccess(ref.group, ref.endpoint);
+        ctx.store.release(snap);
+        pinned = false;
+
+        var peer_buf: [64]u8 = undefined;
+        const peer = peerText(client.link.conn.stream, &peer_buf);
+        const public_scheme = if (client.link.conn.transport == null) "http" else "https";
+        const status = (if (h2_upstream)
+            grpc.forward(client, &origin.conn, first, if (protocol == .h2_tls) "https" else "http", peer, public_scheme, limits.stream_idle_timeout_ms, deadline_at, native)
+        else
+            http2_http1.forward(client, &origin.conn, first, method, target, authority, peer, public_scheme, ms(limits.stream_idle_timeout_ms))) catch |err| {
+            if (err == error.Canceled or client.isCanceled()) return;
+            _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
+            return self.respond(client, native, if (err == error.Timeout) 504 else 502, if (err == error.Timeout and deadline_at != null) .deadline_exceeded else .unavailable);
+        };
+        ctx.counters.onResponse(status);
+    }
+
+    fn respond(self: *H2Routes, stream: *http2.Stream, native: bool, status: u16, grpc_status: grpc.Status) !void {
+        if (native) {
+            try grpc.sendStatus(stream, grpc_status);
+            self.ctx.counters.onResponse(200);
+            return;
+        }
+        if (stream.hasSentHeaders()) {
+            stream.reset(.internalError);
+            return;
+        }
+        var buf: [3]u8 = undefined;
+        const code = try std.fmt.bufPrint(&buf, "{d:0>3}", .{status});
+        try stream.sendHeaders(&.{.{ .name = ":status", .value = code }}, true);
+        self.ctx.counters.onResponse(status);
+    }
+};
+
+fn dialHttp2(ctx: *Ctx, client: *http2.Stream, endpoint: config.Endpoint, timeout_ms: u32, policy: ?tls.UpstreamPolicy) !*upstream.Connection {
+    const Result = union(enum) { connected: anyerror!*upstream.Connection, disconnected: Io.Cancelable!void };
+    var results: [2]Result = undefined;
+    var select = Io.Select(Result).init(ctx.io, &results);
+    defer while (select.cancel()) |result| switch (result) {
+        .connected => |opened| if (opened) |conn| {
+            conn.conn.close();
+            ctx.allocator.destroy(conn);
+        } else |_| {},
+        .disconnected => {},
+    };
+    try select.concurrent(.disconnected, http2.Stream.waitForCancel, .{client});
+    try select.concurrent(.connected, upstream.dial, .{ ctx.allocator, ctx.io, endpoint, timeout_ms, policy, true });
+    return switch (try select.await()) {
+        .connected => |result| result,
+        .disconnected => error.Canceled,
+    };
+}
+
+fn serveHttp2(ctx: *Ctx, listener: usize, conn: *http1.Conn, idle_ms: u32) !void {
+    var routes: H2Routes = .{
+        .ctx = ctx,
+        .listener = listener,
+        .selection = try route.SelectionState.init(ctx.allocator, ctx.group_count),
+    };
+    defer routes.selection.deinit(ctx.allocator);
+    var link: http2.Link = undefined;
+    try link.init(ctx.allocator, conn, idle_ms, .{ .context = &routes, .run = H2Routes.handle });
+    defer link.deinit();
+    try link.start();
+    var drain = try Io.concurrent(ctx.io, watchHttp2Drain, .{ ctx, &link });
+    defer drain.cancel(ctx.io);
+    link.readLoop();
+}
+
+fn watchHttp2Drain(ctx: *Ctx, link: *http2.Link) void {
+    ctx.draining.wait(ctx.io) catch return;
+    link.startDrain() catch {};
+}
+
 fn upstreamFailed(ctx: *Ctx, snap: *config_store.Snapshot, ref: route.EndpointRef, client: *http1.Conn, status: u16, body: []const u8, timeout: Io.Timeout) void {
     snap.registry.markFailure(ref.group, ref.endpoint, nowNs(ctx.io));
     _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
@@ -466,7 +667,6 @@ fn upstreamFailed(ctx: *Ctx, snap: *config_store.Snapshot, ref: route.EndpointRe
 }
 
 fn websocketPump(io: Io, client: *http1.Conn, origin: *http1.Conn, idle_ms: u32) void {
-    _ = io;
     const Pump = struct {
         src: *http1.Conn,
         dst: *http1.Conn,
@@ -488,12 +688,12 @@ fn websocketPump(io: Io, client: *http1.Conn, origin: *http1.Conn, idle_ms: u32)
     const timeout: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(idle_ms), .clock = .awake } };
     const up = Pump{ .src = client, .dst = origin, .timeout = timeout };
     const down = Pump{ .src = origin, .dst = client, .timeout = timeout };
-    const down_thread = std.Thread.spawn(.{}, Pump.run, .{down}) catch {
+    var down_task = Io.concurrent(io, Pump.run, .{down}) catch {
         Pump.run(down);
         return;
     };
     Pump.run(up);
-    down_thread.join();
+    down_task.cancel(io);
 }
 
 fn normalizeHost(raw: []const u8, buf: *[256]u8) ?[]const u8 {

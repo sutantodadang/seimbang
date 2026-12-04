@@ -80,6 +80,7 @@ def main():
     parser.add_argument("--proxy", type=Path, required=True)
     parser.add_argument("--duration", type=int, default=60)
     parser.add_argument("--clients", type=int, default=16)
+    parser.add_argument("--max-threads", type=int, help="fail if observed proxy OS threads exceed this budget")
     args = parser.parse_args()
     if min(args.duration, args.clients) < 1:
         parser.error("duration and clients must be positive")
@@ -137,15 +138,18 @@ def main():
             subprocess.run([binary, "shutdown", "--socket", control_address], check=True, capture_output=True, timeout=5)
             if proxy.wait(timeout=5) != 0:
                 raise RuntimeError("proxy did not shut down cleanly")
+            peak_threads = max(item["threads"] for item in samples)
             print(json.dumps({
                 "duration_s": args.duration, "clients": args.clients, "requests": count,
                 "requests_per_s": round(count / args.duration, 1), "p99_ms_upper_bound": bucket / 10,
                 "errors": 0, "idle_rss_kib": idle["rss_kib"],
                 "peak_sampled_rss_kib": max(item["rss_kib"] for item in samples),
                 "peak_sampled_fds": max(item["fds"] for item in samples),
-                "peak_sampled_threads": max(item["threads"] for item in samples),
+                "peak_sampled_threads": peak_threads,
                 "cpu_s": round(samples[-1]["cpu_s"] - idle["cpu_s"], 2), "shutdown": "ok",
             }))
+            if args.max_threads is not None and peak_threads > args.max_threads:
+                raise RuntimeError(f"observed {peak_threads} proxy threads, budget {args.max_threads}")
         finally:
             if proxy.poll() is None:
                 proxy.kill()

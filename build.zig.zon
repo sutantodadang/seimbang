@@ -32,6 +32,16 @@
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
+        .httpx = .{
+            .lazy = true,
+            .url = "git+https://github.com/muhammad-fiaz/httpx.zig.git#fefbe6309aef7dd2666927167b387fe3dcc46054",
+            .hash = "httpx-0.2.4-8qj2epQhTQGNuUxY5AftCiN1eW1GEltuUyChdvP4QqqC",
+        },
+        .zio = .{
+            .lazy = true,
+            .url = "git+https://github.com/lalinsky/zio.git#0284ea5e4bd276ef86e5bee1155a5278b0ee9830",
+            .hash = "zio-0.20.1-xHbVVFFMMABwTsQaTDgI2mg1rDDHZYteGeQ3o6Da6RpP",
+        },
         .zig_tls = .{
             .lazy = true,
             .url = "git+https://github.com/zig-utils/zig-tls.git#b13b9316b1f9e2d5cd5e50b353df530fbed58e3f",

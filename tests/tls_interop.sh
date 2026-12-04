@@ -55,7 +55,7 @@ def exchange(port, name, version, cafile, path="/"):
     ctx.set_alpn_protocols(["http/1.1"])
     with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
         with ctx.wrap_socket(raw, server_hostname=name) as conn:
-            assert conn.selected_alpn_protocol() in (None, "http/1.1")
+            assert conn.selected_alpn_protocol() == "http/1.1", version.name
             fingerprint = hashlib.sha256(conn.getpeercert(binary_form=True)).hexdigest()
             conn.sendall(f"GET {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n".encode())
             parts = []
