@@ -1,6 +1,7 @@
 """Multiplex requests from hyper-h2 over TLS and h2c into an HTTP/1.1 origin."""
 
 import contextlib
+import http.client
 import http.server
 import json
 from pathlib import Path
@@ -28,13 +29,16 @@ class Origin(http.server.BaseHTTPRequestHandler):
             if self.connection.recv(1) == b"":
                 self.server.cancel_seen.set()
             return
-        if self.path == "/drain":
+        if self.path == "/modified":
+            body = f"set={self.headers.get('X-Set')};add={self.headers.get('X-Add')};removed={'yes' if self.headers.get('X-Remove') is None else 'no'}".encode()
+        elif self.path == "/drain":
             self.server.drain_started.set()
             assert self.server.drain_release.wait(5)
             body = b"drained"
         else:
             body = self.path.encode() + b"\n" + b"x" * 98304
         self.send_response(200)
+        self.send_header("X-Origin", "original")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -195,6 +199,37 @@ def verify_initial_window(public):
             tcp.sendall(client.data_to_send())
 
 
+def verify_header_modifiers(public):
+    with socket.create_connection(("127.0.0.1", public), timeout=5) as tcp:
+        tcp.settimeout(5)
+        client = h2.connection.H2Connection()
+        client.initiate_connection()
+        client.send_headers(1, [
+            (":method", "GET"), (":scheme", "http"), (":authority", "localhost"), (":path", "/modified"),
+            ("x-tier", "gold"), ("x-set", "old"), ("x-add", "original"), ("x-remove", "drop"),
+        ], end_stream=True)
+        tcp.sendall(client.data_to_send())
+        status, headers, body, seen = None, {}, bytearray(), []
+        while True:
+            data = tcp.recv(16384)
+            assert data, "peer closed before modified HTTP/2 response completed"
+            for event in client.receive_data(data):
+                seen.append(repr(event))
+                if isinstance(event, h2.events.ResponseReceived):
+                    headers = {name.decode(): value.decode() for name, value in event.headers}
+                    status = headers.get(":status")
+                elif isinstance(event, h2.events.DataReceived):
+                    body.extend(event.data)
+                    client.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                elif isinstance(event, h2.events.StreamEnded):
+                    assert status == "200", (status, seen)
+                    assert headers.get("x-origin") == "gateway", headers
+                    assert body == b"set=fixed;add=original,extra;removed=yes", body
+                    tcp.sendall(client.data_to_send())
+                    return
+            tcp.sendall(client.data_to_send())
+
+
 def main(binary):
     with tempfile.TemporaryDirectory() as folder, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin) as origin:
         origin.drain_started = threading.Event()
@@ -214,11 +249,28 @@ def main(binary):
                     {"name": "tls", "address": f"127.0.0.1:{public_tls}", "certificates": [files]},
                     {"name": "clear", "address": f"127.0.0.1:{public_plain}", "h2c": True},
                 ],
-                "routes": [{"listener": name, "backends": [{"group": "origin"}]} for name in ("tls", "clear")],
+                "routes": [{"listener": name, "backends": [{"group": "origin"}]} for name in ("tls", "clear")] + [{
+                    "listener": "clear", "host": "localhost", "path_prefix": "/modified",
+                    "header_matches": [{"name": "X-Tier", "value": "gold"}],
+                    "request_header_modifier": {
+                        "set": [{"name": "X-Set", "value": "fixed"}],
+                        "add": [{"name": "X-Add", "value": "extra"}],
+                        "remove": ["X-Remove"],
+                    },
+                    "response_header_modifier": {"set": [{"name": "X-Origin", "value": "gateway"}]},
+                    "backends": [{"group": "origin"}],
+                }],
                 "backend_groups": [{"name": "origin", "endpoints": [f"127.0.0.1:{origin.server_port}"]}],
                 "control": {"socket": f"127.0.0.1:{control}"},
             }
             with serve(binary, config, directory) as process:
+                http1 = http.client.HTTPConnection("127.0.0.1", public_plain, timeout=5)
+                http1.request("GET", "/ordinary-http1")
+                response = http1.getresponse()
+                assert response.status == 200
+                assert response.read() == b"/ordinary-http1\n" + b"x" * 98304
+                http1.close()
+                verify_header_modifiers(public_plain)
                 for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
                     tls = ssl.create_default_context(cafile=files["cert_file"])
                     tls.minimum_version = tls.maximum_version = version
@@ -238,8 +290,13 @@ def main(binary):
         finally:
             origin.shutdown()
             thread.join()
-    print("HTTP/2 ALPN on TLS 1.2 and TLS 1.3, h2c, multiplexing, HTTP/1.1 upstream, and GOAWAY drain passed")
+    print("HTTP/1.1 and h2c autodetection, HTTP/2 ALPN on TLS 1.2 and TLS 1.3, HTTP/2 header modifiers, multiplexing, HTTP/1.1 upstream, and GOAWAY drain passed")
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    args = sys.argv[1:]
+    if args[:1] == ["--proxy"]:
+        args = args[1:]
+    if len(args) != 1:
+        raise SystemExit("usage: http2_interop.py [--proxy] PROXY_BINARY")
+    main(Path(args[0]).resolve())

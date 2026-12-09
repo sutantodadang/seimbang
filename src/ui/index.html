@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#14283c">
+  <title>Gateway overview · Seimbang</title>
+  <link rel="stylesheet" href="/dashboard.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="Seimbang gateway overview">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-name">Seimbang</span>
+      </a>
+      <span class="topbar-context"><span class="context-dot" aria-hidden="true"></span><span>Gateway control plane</span></span>
+    </div>
+  </header>
+  <main class="page-shell">
+    <div class="page-heading">
+      <div>
+        <p class="eyebrow">Operations</p>
+        <h1>Gateway overview</h1>
+        <p class="page-description">Current traffic state, configured routes, and backend availability.</p>
+      </div>
+      <button id="refresh-button" class="refresh-button" type="button">
+        <span aria-hidden="true">↻</span> Refresh status
+      </button>
+    </div>
+
+    <section id="health-overview" class="health-overview" data-state="loading" aria-labelledby="ready">
+      <div class="health-summary">
+        <span class="health-symbol" aria-hidden="true"><span></span></span>
+        <div>
+          <p class="eyebrow">Proxy status</p>
+          <h2 id="ready" aria-live="polite">Checking gateway</h2>
+          <p id="health-detail" class="health-detail">Waiting for the local status API.</p>
+        </div>
+      </div>
+      <div class="health-metrics" aria-label="Gateway counters">
+        <div class="health-metric"><span>Generation</span><strong id="generation">—</strong></div>
+        <div class="health-metric"><span>Active connections</span><strong id="active">—</strong></div>
+      </div>
+    </section>
+
+    <section id="rejection-panel" class="rejection-panel" aria-live="polite" hidden>
+      <span class="rejection-symbol" aria-hidden="true">!</span>
+      <div><h2>Configuration update rejected</h2><p id="rejection"></p></div>
+    </section>
+
+    <div class="data-grid">
+      <section class="data-panel" aria-labelledby="routes-title">
+        <div class="panel-heading">
+          <div><h2 id="routes-title">Routes</h2><p>Host and path rules currently loaded by the proxy.</p></div>
+          <span id="route-count" class="count-badge">—</span>
+        </div>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Configured routes">
+          <table>
+            <thead><tr><th scope="col">Listener</th><th scope="col">Host</th><th scope="col">Path</th></tr></thead>
+            <tbody id="routes"><tr><td colspan="3" class="empty-cell">Loading routes…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="data-panel" aria-labelledby="endpoints-title">
+        <div class="panel-heading">
+          <div><h2 id="endpoints-title">Backend endpoints</h2><p>Health eligibility for new traffic.</p></div>
+          <span id="endpoint-count" class="count-badge">—</span>
+        </div>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Backend endpoint health">
+          <table>
+            <thead><tr><th scope="col">Group</th><th scope="col">Address</th><th scope="col">State</th></tr></thead>
+            <tbody id="endpoints"><tr><td colspan="3" class="empty-cell">Loading endpoints…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+    <footer class="page-footer"><span>Read-only operator view</span><span>Refreshes every 5 seconds</span></footer>
+    <script src="/dashboard.js"></script>
+  </main>
+</body>
+</html>

@@ -1,0 +1,36 @@
+name: benchmark
+
+on:
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  matched-http1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Install h2load
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nghttp2-client
+      - name: Run matched benchmark matrix
+        run: bash scripts/bench/run-matrix.sh --output "$RUNNER_TEMP/benchmark-results"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matched-http1-${{ github.run_id }}
+          path: ${{ runner.temp }}/benchmark-results
+          if-no-files-found: ignore
+          retention-days: 30

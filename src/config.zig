@@ -5,12 +5,16 @@ pub const Protocol = enum { http1, https, h2c, h2_tls };
 
 pub const CertificateBinding = struct {
     host: ?[]const u8 = null,
-    cert_file: []const u8,
-    key_file: []const u8,
+    verify_hostname: bool = true,
+    cert_file: ?[]const u8 = null,
+    key_file: ?[]const u8 = null,
+    cert_pem: ?[]const u8 = null,
+    key_pem: ?[]u8 = null,
 };
 
 pub const Listener = struct {
     h2c: bool = false,
+    tls: bool = false,
     name: []const u8,
     host: []const u8,
     port: u16,
@@ -43,14 +47,33 @@ pub const WeightedGroup = struct {
     weight: u32,
 };
 
+pub const HeaderField = struct { name: []const u8, value: []const u8 };
+pub const HeaderMatch = struct { name: []const u8, value: []const u8 };
+pub const HeaderModifier = struct {
+    add: []const HeaderField = &.{},
+    set: []const HeaderField = &.{},
+    remove: []const []const u8 = &.{},
+};
+
+pub const Redirect = struct {
+    hostname: []const u8,
+    status_code: u16 = 302,
+};
+
 pub const Route = struct {
     listener: []const u8,
     listener_index: usize,
     /// Lowercased, without a port. "*" matches every request host.
     host: []const u8,
     path_prefix: []const u8,
+    path_exact: ?[]const u8 = null,
+    grpc_route: bool = false,
     grpc_service: ?[]const u8 = null,
     grpc_method: ?[]const u8 = null,
+    header_matches: []const HeaderMatch = &.{},
+    request_header_modifier: ?HeaderModifier = null,
+    response_header_modifier: ?HeaderModifier = null,
+    redirect: ?Redirect = null,
     backends: []const WeightedGroup,
 };
 
@@ -69,6 +92,11 @@ pub const Admin = struct {
     port: u16,
 };
 
+pub const Probe = struct {
+    host: []const u8,
+    port: u16,
+};
+
 pub const Control = struct {
     /// `host:port` (loopback TCP) or a filesystem path (unix socket on POSIX).
     socket: []const u8,
@@ -83,6 +111,7 @@ pub const Config = struct {
     groups: []BackendGroup,
     limits: Limits,
     admin: ?Admin,
+    probe: ?Probe,
     control: ?Control,
     workers: u32,
 
@@ -137,7 +166,7 @@ pub fn parseHostPort(text: []const u8) error{ MalformedAddress, InvalidPort }!Ho
     return .{ .host = host, .port = @intCast(port) };
 }
 
-fn validHost(host: []const u8) bool {
+pub fn validHost(host: []const u8) bool {
     if (host.len == 0 or host.len > 255) return false;
     for (host) |c| {
         switch (c) {
@@ -145,6 +174,13 @@ fn validHost(host: []const u8) bool {
             else => {},
         }
     }
+    return true;
+}
+
+fn validCertificateHost(host: []const u8) bool {
+    const name = if (std.mem.startsWith(u8, host, "*.")) host[2..] else host;
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, '*') != null) return false;
+    std.Io.net.HostName.validate(name) catch return false;
     return true;
 }
 
@@ -179,14 +215,20 @@ pub fn lastError() []const u8 {
     return diag_buffer[0..diag_len];
 }
 
-const ListenerView = struct { name: []const u8, address: []const u8, certificates: []const CertificateBinding = &.{}, h2c: bool = false };
+const ListenerView = struct { name: []const u8, address: []const u8, certificates: []const CertificateBinding = &.{}, h2c: bool = false, tls: bool = false };
 const BackendRefView = struct { group: []const u8, weight: u32 = 1 };
 const RouteView = struct {
     listener: []const u8,
     host: ?[]const u8 = null,
-    path_prefix: []const u8 = "/",
+    path_prefix: ?[]const u8 = null,
+    path_exact: ?[]const u8 = null,
+    grpc_route: bool = false,
     grpc_service: ?[]const u8 = null,
     grpc_method: ?[]const u8 = null,
+    header_matches: []const HeaderMatch = &.{},
+    request_header_modifier: ?HeaderModifier = null,
+    response_header_modifier: ?HeaderModifier = null,
+    redirect: ?Redirect = null,
     backends: []const BackendRefView,
 };
 const HealthView = struct { path: []const u8 = "/", interval_ms: u32 = 0, grpc_service: []const u8 = "" };
@@ -199,6 +241,7 @@ const GroupView = struct {
     ca_file: ?[]const u8 = null,
 };
 const AdminView = struct { address: []const u8 };
+const ProbeView = struct { address: []const u8 };
 const ControlView = struct { socket: []const u8 };
 const LimitsView = struct {
     max_connections: u32 = 1024,
@@ -216,6 +259,7 @@ const View = struct {
     backend_groups: []const GroupView,
     limits: LimitsView = .{},
     admin: ?AdminView = null,
+    probe: ?ProbeView = null,
     control: ?ControlView = null,
     workers: u32 = 1,
 };
@@ -223,13 +267,25 @@ const View = struct {
 pub const ParseError = error{ InvalidConfig, OutOfMemory };
 
 pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Config {
-    return parseWithDiag(gpa, bytes) catch |err| {
+    return parseInternal(gpa, bytes, false) catch |err| {
+        std.debug.print("config: {s}\n", .{lastError()});
+        return err;
+    };
+}
+
+/// Managed generations may be empty after authorized route withdrawals.
+pub fn parseManaged(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Config {
+    return parseInternal(gpa, bytes, true) catch |err| {
         std.debug.print("config: {s}\n", .{lastError()});
         return err;
     };
 }
 
 pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Config {
+    return parseInternal(gpa, bytes, false);
+}
+
+fn parseInternal(gpa: std.mem.Allocator, bytes: []const u8, allow_empty_routes: bool) ParseError!Config {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -250,14 +306,16 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
         diag("listeners: at least one listener is required", .{});
         return error.InvalidConfig;
     }
-    if (view.routes.len == 0) {
+    if (view.routes.len == 0 and !allow_empty_routes) {
         diag("routes: at least one route is required", .{});
         return error.InvalidConfig;
     }
-    if (view.backend_groups.len == 0) {
-        diag("backend_groups: at least one group is required", .{});
-        return error.InvalidConfig;
-    }
+    if (view.backend_groups.len == 0 and !allow_empty_routes) for (view.routes) |route| {
+        if (route.backends.len != 0) {
+            diag("backend_groups: at least one group is required", .{});
+            return error.InvalidConfig;
+        }
+    };
     if (view.workers == 0 or view.workers > 64) {
         diag("workers must be in 1..64", .{});
         return error.InvalidConfig;
@@ -283,17 +341,38 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
             diag("listeners[{d}].address has an invalid host", .{i});
             return error.InvalidConfig;
         }
-        if (lv.certificates.len > 32 or (lv.certificates.len != 0 and lv.certificates[0].host != null)) {
-            diag("listeners[{d}].certificates requires a default first and at most 32 entries", .{i});
+        const tls_enabled = lv.tls or lv.certificates.len != 0;
+        if (lv.certificates.len > 32) {
+            diag("listeners[{d}].certificates supports at most 32 entries", .{i});
             return error.InvalidConfig;
         }
-        if (lv.h2c and lv.certificates.len != 0) {
+        if (tls_enabled and lv.certificates.len == 0 and !allow_empty_routes) {
+            diag("listeners[{d}].tls requires a certificate in standalone mode", .{i});
+            return error.InvalidConfig;
+        }
+        if (lv.h2c and tls_enabled) {
             diag("listeners[{d}].h2c requires a cleartext listener", .{i});
             return error.InvalidConfig;
         }
         for (lv.certificates, 0..) |binding, j| {
-            if (binding.cert_file.len == 0 or binding.key_file.len == 0) {
+            const file_pair = binding.cert_file != null and binding.key_file != null;
+            const pem_pair = binding.cert_pem != null and binding.key_pem != null;
+            if (file_pair == pem_pair or
+                (binding.cert_file != null) != (binding.key_file != null) or
+                (binding.cert_pem != null) != (binding.key_pem != null))
+            {
                 diag("listeners[{d}].certificates[{d}] requires a PEM certificate and key", .{ i, j });
+                return error.InvalidConfig;
+            }
+            if (file_pair) {
+                if (binding.cert_file.?.len == 0 or binding.key_file.?.len == 0) {
+                    diag("listeners[{d}].certificates[{d}] requires a PEM certificate and key", .{ i, j });
+                    return error.InvalidConfig;
+                }
+            } else if (binding.cert_pem.?.len == 0 or binding.key_pem.?.len == 0 or
+                binding.cert_pem.?.len > 16 * 1024 or binding.key_pem.?.len > 16 * 1024)
+            {
+                diag("listeners[{d}].certificates[{d}] PEM values must be in 1..16384 bytes", .{ i, j });
                 return error.InvalidConfig;
             }
             if (j == 0) continue;
@@ -301,10 +380,10 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
                 diag("listeners[{d}].certificates[{d}].host is required", .{ i, j });
                 return error.InvalidConfig;
             };
-            std.Io.net.HostName.validate(host) catch {
+            if (!validCertificateHost(host)) {
                 diag("listeners[{d}].certificates[{d}].host is invalid", .{ i, j });
                 return error.InvalidConfig;
-            };
+            }
             for (lv.certificates[1..j]) |previous| {
                 if (std.ascii.eqlIgnoreCase(host, previous.host.?)) {
                     diag("listeners[{d}].certificates has duplicate host names", .{i});
@@ -318,6 +397,7 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
             .port = hp.port,
             .certificates = lv.certificates,
             .h2c = lv.h2c,
+            .tls = tls_enabled,
         };
     }
 
@@ -356,10 +436,6 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
                 diag("backend_groups[{d}] has TLS settings on a cleartext protocol", .{i});
                 return error.InvalidConfig;
             }
-        }
-        if (gv.endpoints.len == 0) {
-            diag("backend_groups[{d}].endpoints must not be empty", .{i});
-            return error.InvalidConfig;
         }
         const endpoints = try a.alloc(Endpoint, gv.endpoints.len);
         for (gv.endpoints, 0..) |address, j| {
@@ -413,21 +489,25 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
             diag("routes[{d}].host \"{s}\" is not a valid host or wildcard", .{ i, host_value });
             return error.InvalidConfig;
         }
-        if (rv.path_prefix.len == 0 or rv.path_prefix[0] != '/') {
-            diag("routes[{d}].path_prefix must start with '/'", .{i});
+        if (rv.path_exact != null and rv.path_prefix != null) {
+            diag("routes[{d}] cannot set both path_prefix and path_exact", .{i});
             return error.InvalidConfig;
         }
-        if (rv.path_prefix.len > 1 and rv.path_prefix[rv.path_prefix.len - 1] == '/') {
-            diag("routes[{d}].path_prefix must not end with '/'", .{i});
-            return error.InvalidConfig;
-        }
-        if (std.mem.indexOfAny(u8, rv.path_prefix, "?# ") != null) {
-            diag("routes[{d}].path_prefix must not contain '?', '#', or spaces", .{i});
-            return error.InvalidConfig;
-        }
-        if (rv.backends.len == 0) {
-            diag("routes[{d}].backends must not be empty", .{i});
-            return error.InvalidConfig;
+        const path_prefix = rv.path_prefix orelse "/";
+        if (rv.path_exact) |path| {
+            if (path.len == 0 or path[0] != '/' or std.mem.indexOfAny(u8, path, "?# ") != null) {
+                diag("routes[{d}].path_exact must start with '/' and not contain '?', '#', or spaces", .{i});
+                return error.InvalidConfig;
+            }
+        } else {
+            if (path_prefix.len == 0 or path_prefix[0] != '/') {
+                diag("routes[{d}].path_prefix must start with '/'", .{i});
+                return error.InvalidConfig;
+            }
+            if (std.mem.indexOfAny(u8, path_prefix, "?# ") != null) {
+                diag("routes[{d}].path_prefix must not contain '?', '#', or spaces", .{i});
+                return error.InvalidConfig;
+            }
         }
         const backends = try a.alloc(WeightedGroup, rv.backends.len);
         var total: u64 = 0;
@@ -447,7 +527,7 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
                 .weight = bv.weight,
             };
         }
-        if (total == 0) {
+        if (rv.backends.len != 0 and total == 0) {
             diag("routes[{d}].backends all have weight 0", .{i});
             return error.InvalidConfig;
         }
@@ -457,13 +537,34 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
         if (rv.grpc_method) |method| {
             if (rv.grpc_service == null or !validGrpcName(method, false)) return error.InvalidConfig;
         }
+        for (rv.header_matches) |header| {
+            if (!validHeaderName(header.name) or !validHeaderValue(header.value)) return error.InvalidConfig;
+        }
+        if (!validHeaderModifier(rv.request_header_modifier) or !validHeaderModifier(rv.response_header_modifier)) {
+            diag("routes[{d}] has invalid HTTP header modifier", .{i});
+            return error.InvalidConfig;
+        }
+        if (rv.redirect) |redirect| {
+            if (!validHost(redirect.hostname) or std.mem.indexOfScalar(u8, redirect.hostname, '*') != null or
+                (redirect.status_code != 301 and redirect.status_code != 302 and redirect.status_code != 303 and redirect.status_code != 307 and redirect.status_code != 308))
+            {
+                diag("routes[{d}] has invalid redirect", .{i});
+                return error.InvalidConfig;
+            }
+        }
         routes[i] = .{
             .listener = try a.dupe(u8, rv.listener),
             .listener_index = listener_index.?,
             .host = try lowerDup(a, host_value),
-            .path_prefix = try a.dupe(u8, rv.path_prefix),
+            .path_prefix = try a.dupe(u8, path_prefix),
+            .path_exact = if (rv.path_exact) |path| try a.dupe(u8, path) else null,
+            .grpc_route = rv.grpc_route or rv.grpc_service != null,
             .grpc_service = if (rv.grpc_service) |s| try a.dupe(u8, s) else null,
             .grpc_method = if (rv.grpc_method) |m| try a.dupe(u8, m) else null,
+            .header_matches = rv.header_matches,
+            .request_header_modifier = rv.request_header_modifier,
+            .response_header_modifier = rv.response_header_modifier,
+            .redirect = rv.redirect,
             .backends = backends,
         };
     }
@@ -472,8 +573,9 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
         for (routes[0..i]) |prev| {
             if (prev.listener_index != r.listener_index) continue;
             if (!std.mem.eql(u8, prev.host, r.host)) continue;
-            if (!std.mem.eql(u8, prev.path_prefix, r.path_prefix)) continue;
-            if (!sameName(prev.grpc_service, r.grpc_service) or !sameName(prev.grpc_method, r.grpc_method)) continue;
+            if (!std.mem.eql(u8, prev.path_prefix, r.path_prefix) or !sameName(prev.path_exact, r.path_exact)) continue;
+            if (prev.grpc_route != r.grpc_route or !sameName(prev.grpc_service, r.grpc_service) or !sameName(prev.grpc_method, r.grpc_method)) continue;
+            if (!sameHeaderMatches(prev.header_matches, r.header_matches)) continue;
             diag("routes[{d}] duplicates route {d} for the same listener, host, and path_prefix", .{ i, i });
             return error.InvalidConfig;
         }
@@ -490,6 +592,15 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
             return error.InvalidConfig;
         }
         admin = .{ .host = try lowerDup(a, hp.host), .port = hp.port };
+    }
+
+    var probe: ?Probe = null;
+    if (view.probe) |pv| {
+        const hp = parseHostPort(pv.address) catch {
+            diag("probe.address \"{s}\" must be host:port", .{pv.address});
+            return error.InvalidConfig;
+        };
+        probe = .{ .host = try lowerDup(a, hp.host), .port = hp.port };
     }
 
     var control: ?Control = null;
@@ -528,9 +639,35 @@ pub fn parseWithDiag(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Confi
             .stream_idle_timeout_ms = view.limits.stream_idle_timeout_ms,
         },
         .admin = admin,
+        .probe = probe,
         .control = control,
         .workers = view.workers,
     };
+}
+
+fn validHeaderModifier(modifier: ?HeaderModifier) bool {
+    const m = modifier orelse return true;
+    if (m.add.len + m.set.len + m.remove.len > 32) return false;
+    for (m.add) |field| if (!validHeaderName(field.name) or !validHeaderValue(field.value)) return false;
+    for (m.set) |field| if (!validHeaderName(field.name) or !validHeaderValue(field.value)) return false;
+    for (m.remove) |name| if (!validHeaderName(name)) return false;
+    return true;
+}
+
+pub fn validHeaderName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 256) return false;
+    for (name) |c| {
+        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')) continue;
+        if (std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) != null) continue;
+        return false;
+    }
+    return true;
+}
+
+pub fn validHeaderValue(value: []const u8) bool {
+    if (value.len > 8 * 1024) return false;
+    for (value) |c| if ((c < 32 and c != '\t') or c == 127) return false;
+    return true;
 }
 
 fn validGrpcName(name: []const u8, allow_dots: bool) bool {
@@ -546,6 +683,14 @@ fn validGrpcName(name: []const u8, allow_dots: bool) bool {
 
 fn sameName(a: ?[]const u8, b: ?[]const u8) bool {
     return if (a) |x| if (b) |y| std.mem.eql(u8, x, y) else false else b == null;
+}
+
+fn sameHeaderMatches(a: []const HeaderMatch, b: []const HeaderMatch) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (!std.mem.eql(u8, left.name, right.name) or !std.mem.eql(u8, left.value, right.value)) return false;
+    }
+    return true;
 }
 
 fn lowerDup(a: std.mem.Allocator, s: []const u8) ![]const u8 {
@@ -608,6 +753,18 @@ test "config rejects a non-loopback admin listener" {
     try std.testing.expect(std.mem.indexOf(u8, lastError(), "loopback") != null);
 }
 
+test "config allows remote probe listener without exposing admin endpoints" {
+    const bytes =
+        \\{"listeners":[{"name":"web","address":"127.0.0.1:0"}],
+        \\ "routes":[{"listener":"web","path_prefix":"/","backends":[{"group":"origin"}]}],
+        \\ "backend_groups":[{"name":"origin","endpoints":["127.0.0.1:1"]}],
+        \\ "admin":{"address":"127.0.0.1:9000"},"probe":{"address":"0.0.0.0:9001"}}
+    ;
+    var cfg = try parse(std.testing.allocator, bytes);
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(u16, 9001), cfg.probe.?.port);
+}
+
 test "config rejects a non-numeric endpoint port" {
     const bytes =
         \\{"listeners":[{"name":"web","address":"127.0.0.1:0"}],
@@ -616,4 +773,24 @@ test "config rejects a non-numeric endpoint port" {
     ;
     try std.testing.expectError(error.InvalidConfig, parseWithDiag(std.testing.allocator, bytes));
     try std.testing.expect(std.mem.indexOf(u8, lastError(), "port must be numeric") != null);
+}
+
+test "managed config can publish an empty route set for withdrawal" {
+    const bytes =
+        \\{"listeners":[{"name":"web","address":"0.0.0.0:8080"}],"routes":[],"backend_groups":[],"control":{"socket":"/run/seimbang/control.sock"}}
+    ;
+    var cfg = try parseManaged(std.testing.allocator, bytes);
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(usize, 0), cfg.routes.len);
+    try std.testing.expectError(error.InvalidConfig, parseWithDiag(std.testing.allocator, bytes));
+}
+
+test "managed TLS listener keeps TLS mode when certificate is removed" {
+    const bytes =
+        \\{"listeners":[{"name":"secure","address":"0.0.0.0:8443","tls":true}],"routes":[{"listener":"secure","path_prefix":"/","backends":[{"group":"origin"}]}],"backend_groups":[{"name":"origin","endpoints":["127.0.0.1:8080"]}]}
+    ;
+    var cfg = try parseManaged(std.testing.allocator, bytes);
+    defer cfg.deinit();
+    try std.testing.expect(cfg.listeners[0].tls);
+    try std.testing.expectError(error.InvalidConfig, parseWithDiag(std.testing.allocator, bytes));
 }

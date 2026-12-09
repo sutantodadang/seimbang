@@ -1,0 +1,61 @@
+services:
+  bench-origin:
+    image: nginx:1.27-alpine
+    cpus: 0.25
+    mem_limit: 128m
+
+  seimbang:
+    build:
+      context: ../..
+      dockerfile: packaging/Containerfile
+    image: seimbang:bench
+    command: ["serve", "--config", "/etc/seimbang/config.json"]
+    volumes:
+      - ./configs/seimbang-http.json:/etc/seimbang/config.json:ro
+    cpus: 2.0
+    mem_limit: 512m
+    depends_on:
+      - bench-origin
+
+  haproxy:
+    image: haproxy:3.5.0-alpine
+    volumes:
+      - ./configs/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    cpus: 2.0
+    mem_limit: 512m
+    depends_on:
+      - bench-origin
+
+  traefik:
+    image: traefik:v3.8.1
+    command:
+      - --entrypoints.web.address=:8080
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --providers.file.watch=false
+      - --accesslog=false
+      - --log.level=ERROR
+    volumes:
+      - ./configs/traefik-dynamic.yml:/etc/traefik/dynamic.yml:ro
+    cpus: 2.0
+    mem_limit: 512m
+    depends_on:
+      - bench-origin
+
+  bench-client:
+    build:
+      context: ../..
+      dockerfile: scripts/bench/Clientfile
+    image: seimbang-bench-client:local
+    working_dir: /workspace
+    entrypoint: ["bash"]
+    volumes:
+      - type: bind
+        source: ../..
+        target: /workspace
+        read_only: true
+      - type: bind
+        source: ${BENCH_OUTPUT:-../../bench-out}
+        target: /results
+    cpus: 1.0
+    mem_limit: 512m
+    profiles: [tools]

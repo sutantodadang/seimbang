@@ -39,7 +39,13 @@ sleep 1
 
 curl -fsS -H 'Host: localhost' http://127.0.0.1:18080/ | grep -q origin-a
 curl -fsS http://127.0.0.1:18090/readyz | grep -q ready
-curl -fsS http://127.0.0.1:18090/metrics | grep -q seimbang_requests_total
+metrics="$(curl -fsS http://127.0.0.1:18090/metrics)"
+printf '%s\n' "$metrics" | grep -q seimbang_requests_total
+if command -v promtool >/dev/null; then
+  printf '%s\n' "$metrics" | promtool check metrics
+else
+  echo "promtool unavailable; metrics syntax check skipped" >&2
+fi
 "$proxy" status --socket 127.0.0.1:18091 | grep -q '"ok":true'
 "$proxy" reload --socket 127.0.0.1:18091 | grep -q '"ok":true'
 "$proxy" shutdown --socket 127.0.0.1:18091 >/dev/null

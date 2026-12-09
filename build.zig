@@ -37,6 +37,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    if (target.result.os.tag == .linux) {
+        const controller_exe = b.addExecutable(.{
+            .name = "seimbang-controller",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/controller_main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "seimbang", .module = mod }},
+            }),
+        });
+        b.installArtifact(controller_exe);
+    }
+
     const run_step = b.step("run", "Run the app");
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -53,6 +66,10 @@ pub fn build(b: *std.Build) void {
 
     _ = addModuleTest(b, test_step, target, mod, "tests/route_test.zig", filters);
     _ = addModuleTest(b, test_step, target, mod, "tests/config_store_test.zig", filters);
+    if (target.result.os.tag == .linux) {
+        _ = addModuleTest(b, test_step, target, mod, "tests/kube_client_test.zig", filters);
+    }
+    _ = addModuleTest(b, test_step, target, mod, "tests/kube_translate_test.zig", filters);
 
     // test-proxy starts the built binary from zig-out/bin on loopback.
     const proxy_mod = addModuleTest(b, null, target, mod, "tests/proxy_test.zig", filters);
@@ -159,7 +176,9 @@ fn replaceOnce(b: *std.Build, source: []const u8, before: []const u8, after: []c
 fn http2WithManualCredit(b: *std.Build, dependency: *std.Build.Dependency) *std.Build.Module {
     const provider = dependency.module("httpx");
     const path = "src/protocols/http2/connection.zig";
+    const client_path = "src/client/requestBuilder.zig";
     b.dependOnFileContents(dependency.path(path));
+    b.dependOnFileContents(dependency.path(client_path));
     const dir = dependency.builder.root.openDir(b.graph.io, "src/protocols/http2", .{}) catch @panic("cannot open pinned HTTP/2 sources");
     defer dir.close(b.graph.io);
     const original = dir.readFileAlloc(b.graph.io, "connection.zig", b.allocator, .limited(1 << 20)) catch @panic("cannot read pinned HTTP/2 connection source");
@@ -186,9 +205,33 @@ fn http2WithManualCredit(b: *std.Build, dependency: *std.Build.Dependency) *std.
         \\    fn resetStream(self: *Session, sid: u31, code: ErrorCode) !void {
         \\        if (self.cbs.onReset) |callback| callback(self.cbs.ctx, sid, @backingInt(code));
     );
+    const client_dir = dependency.builder.root.openDir(b.graph.io, "src/client", .{}) catch @panic("cannot open pinned HTTP client sources");
+    defer client_dir.close(b.graph.io);
+    const client_original = client_dir.readFileAlloc(b.graph.io, "requestBuilder.zig", b.allocator, .limited(2 << 20)) catch @panic("cannot read pinned HTTP client source");
+    const client_native = replaceOnce(b, client_original,
+        "const wantNative = opts.clientCertPem != null and resolvedVer != .http2;",
+        "// K3s Go TLS can require HelloRetryRequest; std TLS client does not support it.\n            const wantNative = resolvedVer != .http2;",
+    );
+    const client_tls_errors = replaceOnce(b, client_native,
+        "            .tls => |t| t.read(buf) catch return error.ReadFailed,",
+        \\            .tls => |t| t.read(buf) catch |err| {
+        \\                std.log.warn("HTTPX TLS {s} read failed: {s}", .{ @tagName(t.backend), @errorName(err) });
+        \\                return error.ReadFailed;
+        \\            },
+    );
+    const client_handshake_errors = replaceOnce(b, client_tls_errors,
+        "                .allowTruncation = opts.allowTruncation,\n            }) catch |err| {\n                return mapNativeTlsError(err);\n            };",
+        "                .allowTruncation = opts.allowTruncation,\n            }) catch |err| {\n                std.log.warn(\"HTTPX TLS handshake failed: {s}\", .{@errorName(err)});\n                return mapNativeTlsError(err);\n            };",
+    );
     const sources = b.addWriteFiles();
-    const patched = sources.addCopyDirectory(dependency.path("src"), "src", .{ .exclude_extensions = &.{"protocols/http2/connection.zig"} });
+    const patched = sources.addCopyDirectory(dependency.path("src"), "src", .{ .exclude_extensions = &.{
+        "protocols/http2/connection.zig",
+        "protocols\\http2\\connection.zig",
+        "client/requestBuilder.zig",
+        "client\\requestBuilder.zig",
+    } });
     _ = sources.add(path, callbacks);
+    _ = sources.add(client_path, client_handshake_errors);
     provider.root_source_file = patched.path(b, "httpx.zig");
     return provider;
 }

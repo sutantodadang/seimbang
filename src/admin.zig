@@ -8,6 +8,8 @@ const http1 = @import("http1.zig");
 pub const BoundListener = struct {
     name: []const u8,
     address: []const u8,
+    tls: bool = false,
+    h2c: bool = false,
 };
 
 pub const State = struct {
@@ -17,6 +19,29 @@ pub const State = struct {
     ready: *std.atomic.Value(bool),
     pools: ?*anyopaque = null,
 };
+
+pub fn handleProbeConnection(io: Io, stream: Io.net.Stream, ready: *std.atomic.Value(bool)) Io.Cancelable!void {
+    defer stream.close(io);
+    var conn = http1.Conn.init(io, stream);
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(5), .clock = .awake } };
+    const req = conn.readRequest(timeout) catch {
+        conn.sendSimple(400, "Bad Request", "bad request\n", false, timeout);
+        return;
+    } orelse return;
+    if (!std.mem.eql(u8, req.method, "GET") and !std.mem.eql(u8, req.method, "HEAD")) {
+        conn.sendSimple(405, "Method Not Allowed", "probe only\n", false, timeout);
+    } else if (std.mem.eql(u8, req.path, "/livez")) {
+        send(&conn, "200 OK", "text/plain", "ok\n", timeout) catch return;
+    } else if (std.mem.eql(u8, req.path, "/readyz")) {
+        if (ready.load(.acquire)) {
+            send(&conn, "200 OK", "text/plain", "ready\n", timeout) catch return;
+        } else {
+            send(&conn, "503 Service Unavailable", "text/plain", "not ready\n", timeout) catch return;
+        }
+    } else {
+        conn.sendSimple(404, "Not Found", "not found\n", false, timeout);
+    }
+}
 
 pub fn handleConnection(io: Io, stream: Io.net.Stream, state: *State) Io.Cancelable!void {
     defer stream.close(io);
@@ -53,6 +78,8 @@ pub fn handleConnection(io: Io, stream: Io.net.Stream, state: *State) Io.Cancela
         send(&conn, "200 OK", "text/html; charset=utf-8", dashboard_html, timeout) catch return;
     } else if (std.mem.eql(u8, req.path, "/dashboard.js")) {
         send(&conn, "200 OK", "text/javascript; charset=utf-8", dashboard_js, timeout) catch return;
+    } else if (std.mem.eql(u8, req.path, "/dashboard.css")) {
+        send(&conn, "200 OK", "text/css; charset=utf-8", dashboard_css, timeout) catch return;
     } else {
         conn.sendSimple(404, "Not Found", "not found\n", false, timeout);
     }
@@ -74,6 +101,8 @@ pub fn writeMetrics(w: *Io.Writer, state: *State) !void {
         \\# TYPE seimbang_responses_total counter
         \\# HELP seimbang_connections_total Accepted client connections.
         \\# TYPE seimbang_connections_total counter
+        \\# HELP seimbang_connections_refused_total Connections refused by admission limits.
+        \\# TYPE seimbang_connections_refused_total counter
         \\# HELP seimbang_active_connections Client connections currently open.
         \\# TYPE seimbang_active_connections gauge
         \\# HELP seimbang_upstream_failures_total Upstream connect or response failures.
@@ -125,7 +154,7 @@ pub fn writeStatus(w: *Io.Writer, state: *State) !void {
         try writeJsonString(w, l.name);
         try w.writeAll(",\"address\":");
         try writeJsonString(w, l.address);
-        try w.writeAll("}");
+        try w.print(",\"tls\":{s},\"h2c\":{s}}}", .{ if (l.tls) "true" else "false", if (l.h2c) "true" else "false" });
     }
     try w.writeAll("],\"routes\":[");
     for (snap.config.routes, 0..) |r, i| {
@@ -170,46 +199,6 @@ pub fn writeJsonString(w: *Io.Writer, value: []const u8) !void {
     try w.writeByte('"');
 }
 
-pub const dashboard_html =
-    \\<!doctype html>
-    \\<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    \\<title>Seimbang</title><style>
-    \\body{font:16px/1.5 system-ui,sans-serif;margin:0;background:#0f1115;color:#e6e8ee}
-    \\main{max-width:56rem;margin:0 auto;padding:1.5rem}
-    \\h1{font-size:1.4rem;margin:0 0 1rem}h2{font-size:1rem;margin:1.5rem 0 .5rem;color:#9aa3b2}
-    \\.row{display:flex;gap:.75rem;flex-wrap:wrap}
-    \\.card{background:#171a21;border:1px solid #262b36;border-radius:.6rem;padding:.9rem;flex:1 1 12rem}
-    \\.ok{color:#5fd38d}.bad{color:#ff7a7a}.muted{color:#9aa3b2}
-    \\table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:.4rem;border-bottom:1px solid #262b36}
-    \\:focus-visible{outline:2px solid #7aa2ff;outline-offset:2px}
-    \\</style></head><body><main>
-    \\<h1>Seimbang</h1>
-    \\<div class="row"><div class="card">State <strong id="ready" class="muted">loading</strong></div>
-    \\<div class="card">Generation <strong id="generation">-</strong></div>
-    \\<div class="card">Active connections <strong id="active">-</strong></div></div>
-    \\<h2>Last rejection</h2><p id="rejection" class="muted">none</p>
-    \\<h2>Routes</h2><table><thead><tr><th>Listener</th><th>Host</th><th>Prefix</th></tr></thead><tbody id="routes"></tbody></table>
-    \\<h2>Endpoints</h2><table><thead><tr><th>Group</th><th>Endpoint</th><th>Eligible</th></tr></thead><tbody id="endpoints"></tbody></table>
-    \\<script src="/dashboard.js"></script></main></body></html>
-;
-pub const dashboard_js =
-    \\const $ = (id) => document.getElementById(id);
-    \\function cell(row, text, cls) { const td = document.createElement("td"); td.textContent = text; if (cls) td.className = cls; row.appendChild(td); }
-    \\async function refresh() {
-    \\  try {
-    \\    const res = await fetch("/api/v1/status", { cache: "no-store" });
-    \\    const s = await res.json();
-    \\    $("ready").textContent = s.ready ? "ready" : "not ready";
-    \\    $("ready").className = s.ready ? "ok" : "bad";
-    \\    $("generation").textContent = s.generation;
-    \\    $("active").textContent = s.connections.active;
-    \\    $("rejection").textContent = s.rejected ? `${s.rejected.error} (generation ${s.rejected.generation ?? "?"})` : "none";
-    \\    $("rejection").className = s.rejected ? "bad" : "muted";
-    \\    $("routes").replaceChildren(...s.routes.map(r => { const tr = document.createElement("tr"); cell(tr, r.listener); cell(tr, r.host); cell(tr, r.path_prefix); return tr; }));
-    \\    $("endpoints").replaceChildren(...s.endpoints.map(e => { const tr = document.createElement("tr"); cell(tr, e.group); cell(tr, e.endpoint); cell(tr, e.eligible ? "yes" : "no", e.eligible ? "ok" : "bad"); return tr; }));
-    \\  } catch (err) {
-    \\    $("ready").textContent = "unreachable"; $("ready").className = "bad";
-    \\  }
-    \\}
-    \\refresh(); setInterval(refresh, 5000);
-;
+pub const dashboard_html = @embedFile("ui/index.html");
+pub const dashboard_js = @embedFile("ui/dashboard.js");
+pub const dashboard_css = @embedFile("ui/dashboard.css");

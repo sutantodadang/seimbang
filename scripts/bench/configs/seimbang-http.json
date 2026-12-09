@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "listeners": [{"name":"web","address":"0.0.0.0:8080"}],
+  "routes": [{"listener":"web","host":"localhost","path_prefix":"/","backends":[{"group":"origin","weight":1}]}],
+  "backend_groups": [{"name":"origin","protocol":"http1","endpoints":["bench-origin:80"]}],
+  "admin": {"address":"127.0.0.1:9090"},
+  "control": {"socket":"127.0.0.1:9091"}
+}

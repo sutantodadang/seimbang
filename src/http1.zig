@@ -1,6 +1,7 @@
 //! HTTP/1.1 framing: bounded header parsing, body streaming, and hop-by-hop rules.
 const std = @import("std");
 const tls = @import("tls.zig");
+const config = @import("config.zig");
 const Io = std.Io;
 const net = Io.net;
 const builtin = @import("builtin");
@@ -30,6 +31,46 @@ pub const Header = struct {
     name: []const u8,
     value: []const u8,
 };
+
+pub fn applyHeaderModifier(allocator: std.mem.Allocator, input: []const Header, modifier: config.HeaderModifier) ![]Header {
+    var output: std.ArrayList(Header) = .empty;
+    errdefer output.deinit(allocator);
+    for (input) |header| try appendHeader(allocator, &output, header);
+    for (modifier.set) |header| {
+        removeHeader(&output, header.name);
+        try appendHeader(allocator, &output, .{ .name = header.name, .value = header.value });
+    }
+    for (modifier.add) |header| {
+        var existing: ?usize = null;
+        for (output.items, 0..) |current, index| if (std.ascii.eqlIgnoreCase(current.name, header.name)) {
+            existing = index;
+            break;
+        };
+        if (existing) |index| {
+            output.items[index].value = try std.fmt.allocPrint(allocator, "{s},{s}", .{ output.items[index].value, header.value });
+        } else {
+            try appendHeader(allocator, &output, .{ .name = header.name, .value = header.value });
+        }
+    }
+    for (modifier.remove) |name| removeHeader(&output, name);
+    return try output.toOwnedSlice(allocator);
+}
+
+fn appendHeader(allocator: std.mem.Allocator, headers: *std.ArrayList(Header), header: Header) !void {
+    if (headers.items.len == max_headers) return error.HeaderLimit;
+    try headers.append(allocator, header);
+}
+
+fn removeHeader(headers: *std.ArrayList(Header), name: []const u8) void {
+    var index: usize = 0;
+    while (index < headers.items.len) {
+        if (std.ascii.eqlIgnoreCase(headers.items[index].name, name)) {
+            _ = headers.orderedRemove(index);
+        } else {
+            index += 1;
+        }
+    }
+}
 
 pub const Request = struct {
     method: []const u8,
@@ -111,6 +152,17 @@ pub const Conn = struct {
     /// Buffered bytes not yet consumed.
     pub fn buffered(self: *const Conn) []const u8 {
         return self.buf[self.pos..self.end];
+    }
+
+    /// Peek for a protocol preface without consuming bytes needed by its parser.
+    pub fn matchesPrefix(self: *Conn, prefix: []const u8, timeout: Io.Timeout) Error!bool {
+        while (true) {
+            const avail = self.buffered();
+            const compared = @min(avail.len, prefix.len);
+            if (!std.mem.eql(u8, avail[0..compared], prefix[0..compared])) return false;
+            if (avail.len >= prefix.len) return true;
+            if (try self.readSome(timeout) == null) return false;
+        }
     }
 
     pub fn consume(self: *Conn, n: usize) void {
@@ -385,6 +437,22 @@ pub const Conn = struct {
         }) catch return;
         self.writeAll(&.{ head, body }, timeout) catch {};
     }
+
+    pub fn sendRedirect(self: *Conn, status: u16, location: []const u8, keep_alive: bool, timeout: Io.Timeout) void {
+        const reason: []const u8 = switch (status) {
+            301 => "Moved Permanently",
+            302 => "Found",
+            303 => "See Other",
+            307 => "Temporary Redirect",
+            308 => "Permanent Redirect",
+            else => return,
+        };
+        var buf: [max_head_bytes + 512]u8 = undefined;
+        const head = std.fmt.bufPrint(&buf, "HTTP/1.1 {d} {s}\r\nLocation: {s}\r\nContent-Length: 0\r\nConnection: {s}\r\n\r\n", .{
+            status, reason, location, if (keep_alive) "keep-alive" else "close",
+        }) catch return;
+        self.writeAll(&.{head}, timeout) catch {};
+    }
 };
 
 pub fn timeoutMs(value: u32) Io.Timeout {
@@ -410,6 +478,28 @@ pub fn hasToken(comma_list: []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// Return the single valid protocol only when request explicitly asks for Upgrade.
+pub fn upgradeProtocol(headers: []const Header) ?[]const u8 {
+    var protocol: ?[]const u8 = null;
+    var connection_upgrade = false;
+    for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "connection") and hasToken(header.value, "upgrade")) {
+            connection_upgrade = true;
+        }
+        if (!std.ascii.eqlIgnoreCase(header.name, "upgrade")) continue;
+        if (protocol != null) return null;
+        const value = std.mem.trim(u8, header.value, " \t");
+        const slash = std.mem.indexOfScalar(u8, value, '/');
+        const valid = if (slash) |index|
+            std.mem.indexOfScalar(u8, value[index + 1 ..], '/') == null and isToken(value[0..index]) and isToken(value[index + 1 ..])
+        else
+            isToken(value);
+        if (!valid) return null;
+        protocol = value;
+    }
+    return if (connection_upgrade) protocol else null;
+}
+
 pub fn hopByHop(name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(name, "connection") or
         std.ascii.eqlIgnoreCase(name, "keep-alive") or
@@ -433,18 +523,17 @@ pub fn writeFilteredHead(
     var bytes: [max_head_bytes + 512]u8 = undefined;
     var head = Io.Writer.fixed(&bytes);
     head.print("{s}\r\n", .{first_line}) catch return error.WriteFailed;
+    const upgrade_protocol = if (keep_upgrade) upgradeProtocol(headers) orelse return error.Malformed else null;
     for (headers) |h| {
         if (keep_upgrade) {
-            if (std.ascii.eqlIgnoreCase(h.name, "keep-alive") or
-                std.ascii.eqlIgnoreCase(h.name, "proxy-connection") or
-                std.ascii.eqlIgnoreCase(h.name, "te") or
-                std.ascii.eqlIgnoreCase(h.name, "trailer")) continue;
+            if (hopByHop(h.name) or connectionNames(headers, h.name)) continue;
         } else {
             if (hopByHop(h.name)) continue;
             if (connectionNames(headers, h.name)) continue;
         }
         head.print("{s}: {s}\r\n", .{ h.name, h.value }) catch return error.WriteFailed;
     }
+    if (upgrade_protocol) |protocol| head.print("Connection: Upgrade\r\nUpgrade: {s}\r\n", .{protocol}) catch return error.WriteFailed;
     head.print("{s}\r\n", .{extra}) catch return error.WriteFailed;
     try dst.writeAll(&.{head.buffered()}, timeout);
 }
@@ -456,6 +545,7 @@ pub fn writeRequestHead(
     headers: []const Header,
     forwarded_for: []const u8,
     forwarded_proto: []const u8,
+    upgrade_protocol: ?[]const u8,
     timeout: Io.Timeout,
 ) Error!void {
     var bytes: [max_head_bytes + 512]u8 = undefined;
@@ -469,6 +559,7 @@ pub fn writeRequestHead(
         if (std.ascii.eqlIgnoreCase(h.name, "x-forwarded-host")) continue;
         head.print("{s}: {s}\r\n", .{ h.name, h.value }) catch return error.WriteFailed;
     }
+    if (upgrade_protocol) |protocol| head.print("Connection: Upgrade\r\nUpgrade: {s}\r\n", .{protocol}) catch return error.WriteFailed;
     head.print("X-Forwarded-For: {s}\r\nX-Forwarded-Proto: {s}\r\n\r\n", .{ forwarded_for, forwarded_proto }) catch return error.WriteFailed;
     try dst.writeAll(&.{head.buffered()}, timeout);
 }
@@ -534,4 +625,33 @@ test "request parsing rejects conflicting framing" {
     const msg = "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n";
     try client.writeAll(&.{msg}, .none);
     try std.testing.expectError(error.Malformed, origin.readRequest(.none));
+}
+
+test "header modifier is case-insensitive and applies set add remove" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const input = [_]Header{
+        .{ .name = "X-Set", .value = "old" },
+        .{ .name = "x-add", .value = "original" },
+        .{ .name = "X-Remove", .value = "drop" },
+    };
+    const modifier = config.HeaderModifier{
+        .set = &.{.{ .name = "x-set", .value = "fixed" }},
+        .add = &.{.{ .name = "X-Add", .value = "extra" }},
+        .remove = &.{"x-remove"},
+    };
+    const headers = try applyHeaderModifier(arena.allocator(), &input, modifier);
+    try std.testing.expectEqual(@as(usize, 2), headers.len);
+    var saw_set = false;
+    var saw_add = false;
+    for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "x-set")) {
+            saw_set = true;
+            try std.testing.expectEqualStrings("fixed", header.value);
+        } else if (std.ascii.eqlIgnoreCase(header.name, "x-add")) {
+            saw_add = true;
+            try std.testing.expectEqualStrings("original,extra", header.value);
+        }
+    }
+    try std.testing.expect(saw_set and saw_add);
 }

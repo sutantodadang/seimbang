@@ -3,8 +3,11 @@ const std = @import("std");
 const Io = std.Io;
 const http1 = @import("http1.zig");
 const http2 = @import("http2.zig");
+const config = @import("config.zig");
 
-pub fn forward(client: *http2.Stream, origin: *http1.Conn, initial: http2.HeaderBlock, method: []const u8, target: []const u8, authority: []const u8, peer: []const u8, scheme: []const u8, timeout: Io.Timeout) !u16 {
+pub fn forward(client: *http2.Stream, origin: *http1.Conn, initial: http2.HeaderBlock, method: []const u8, target: []const u8, authority: []const u8, peer: []const u8, scheme: []const u8, request_modifier: ?config.HeaderModifier, response_modifier: ?config.HeaderModifier, timeout: Io.Timeout) !u16 {
+    var arena: std.heap.ArenaAllocator = .init(client.link.allocator);
+    defer arena.deinit();
     var headers: [http1.max_headers]http1.Header = undefined;
     var count: usize = 1;
     var has_length = false;
@@ -22,9 +25,13 @@ pub fn forward(client: *http2.Stream, origin: *http1.Conn, initial: http2.Header
         headers[count] = .{ .name = "transfer-encoding", .value = "chunked" };
         count += 1;
     }
+    const request_headers = if (request_modifier) |modifier|
+        try http1.applyHeaderModifier(arena.allocator(), headers[0..count], modifier)
+    else
+        headers[0..count];
     var cancellation = try Io.concurrent(origin.io, closeOnCancel, .{ client, origin });
     defer cancellation.cancel(origin.io);
-    try http1.writeRequestHead(origin, method, target, headers[0..count], peer, scheme, timeout);
+    try http1.writeRequestHead(origin, method, target, request_headers, peer, scheme, null, timeout);
     var upload = if (!initial.end) try Io.concurrent(origin.io, uploadRequest, .{ client, origin, chunked, timeout }) else null;
     defer if (upload) |*task| task.cancel(origin.io);
 
@@ -34,7 +41,7 @@ pub fn forward(client: *http2.Stream, origin: *http1.Conn, initial: http2.Header
         const final = response.status >= 200;
         const no_body = final and (std.mem.eql(u8, method, "HEAD") or response.status == 204 or response.status == 304);
         const ended = no_body or (final and response.content_length == 0);
-        try responseHeaders(client, response, ended);
+        try responseHeaders(client, response, response_modifier, ended);
         if (!final) continue;
         if (ended) return response.status;
         if (response.chunked) {
@@ -83,14 +90,15 @@ fn sendRequestData(client: *http2.Stream, origin: *http1.Conn, chunked: bool, ti
     }
 }
 
-fn responseHeaders(client: *http2.Stream, response: http1.Response, end: bool) !void {
+fn responseHeaders(client: *http2.Stream, response: http1.Response, modifier: ?config.HeaderModifier, end: bool) !void {
     var arena: std.heap.ArenaAllocator = .init(client.link.allocator);
     defer arena.deinit();
     var fields: [http1.max_headers + 1]http2.Header = undefined;
     var status: [3]u8 = undefined;
     fields[0] = .{ .name = ":status", .value = try std.fmt.bufPrint(&status, "{d:0>3}", .{response.status}) };
     var count: usize = 1;
-    for (response.headers) |field| {
+    const modified = if (modifier) |value| try http1.applyHeaderModifier(arena.allocator(), response.headers, value) else response.headers;
+    for (modified) |field| {
         if (http1.hopByHop(field.name) or std.ascii.eqlIgnoreCase(field.name, "transfer-encoding")) continue;
         for (response.headers) |connection| {
             if (std.ascii.eqlIgnoreCase(connection.name, "connection") and http1.hasToken(connection.value, field.name)) break;

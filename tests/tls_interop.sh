@@ -72,7 +72,12 @@ with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     first = certificate(directory, "localhost", 1, ec)
     replacement = certificate(directory, "localhost", 2, ec)
     named = {"host": "other.test", **certificate(directory, "other.test", 3, ec)}
+    wildcard = {"host": "*.wildcard.test", **certificate(directory, "*.wildcard.test", 6, ec)}
     upstream = certificate(directory, "upstream.test", 4, rsa)
+    rsa_listener = {"host": "rsa.test", **certificate(directory, "rsa.test", 5, rsa)}
+    traditional_key = directory / "rsa-traditional.key"
+    subprocess.run(["openssl", "rsa", "-in", rsa_listener["key_file"], "-traditional", "-out", traditional_key], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rsa_listener["key_file"] = str(traditional_key)
 
     origin = stack.enter_context(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin))
     origin_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -87,7 +92,7 @@ with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     endpoint = f"localhost:{origin.server_port}"
     config = {
         "schema_version": 1,
-        "listeners": [{"name": "web", "address": f"127.0.0.1:{public}", "certificates": [first, named]}],
+        "listeners": [{"name": "web", "address": f"127.0.0.1:{public}", "certificates": [first, named, wildcard, rsa_listener]}],
         "routes": [
             {"listener": "web", "backends": [{"group": "verified"}]},
             {"listener": "web", "path_prefix": "/wrong-name", "backends": [{"group": "wrong-name"}]},
@@ -119,6 +124,8 @@ with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
             assert fingerprint == peer_fingerprint(first["cert_file"])
             assert b" 200 " in response and response.endswith(b"https"), response
         assert exchange(public, "other.test", ssl.TLSVersion.TLSv1_3, named["cert_file"])[0] == peer_fingerprint(named["cert_file"])
+        assert exchange(public, "api.wildcard.test", ssl.TLSVersion.TLSv1_3, wildcard["cert_file"])[0] == peer_fingerprint(wildcard["cert_file"])
+        assert exchange(public, "rsa.test", ssl.TLSVersion.TLSv1_3, rsa_listener["cert_file"])[0] == peer_fingerprint(rsa_listener["cert_file"])
 
         for path_error in ("/wrong-name", "/wrong-ca"):
             response = exchange(public, "localhost", ssl.TLSVersion.TLSv1_3, first["cert_file"], path_error)[1]

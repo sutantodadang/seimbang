@@ -19,20 +19,21 @@ pub const Snapshot = struct {
     retired: std.atomic.Value(bool),
 
     pub fn create(allocator: std.mem.Allocator, io: Io, cfg: config.Config, generation: Generation) !*Snapshot {
+        var owned_config = cfg;
         const snap = try allocator.create(Snapshot);
         errdefer allocator.destroy(snap);
-        const table = try route.RouteTable.compile(allocator, &cfg);
+        const table = try route.RouteTable.compile(allocator, &owned_config);
         errdefer {
             var t = table;
             t.deinit();
         }
-        var registry = try health.Registry.init(allocator, cfg.groups);
+        var registry = try health.Registry.init(allocator, owned_config.groups);
         errdefer registry.deinit(allocator);
-        const tls_material = try tls.Material.prepare(allocator, io, &cfg);
+        const tls_material = try tls.Material.prepare(allocator, io, &owned_config);
         snap.* = .{
             .generation = generation,
             .source_hash = cfg.source_hash,
-            .config = cfg,
+            .config = owned_config,
             .table = table,
             .registry = registry,
             .tls_material = tls_material,
@@ -200,12 +201,24 @@ pub const Store = struct {
 fn sameStartupSettings(a: *const config.Config, b: *const config.Config) bool {
     if (a.listeners.len != b.listeners.len) return false;
     if (a.workers != b.workers) return false;
+    if ((a.admin == null) != (b.admin == null) or (a.probe == null) != (b.probe == null) or (a.control == null) != (b.control == null)) return false;
+    if (a.admin) |x| {
+        const y = b.admin.?;
+        if (!std.mem.eql(u8, x.host, y.host) or x.port != y.port) return false;
+    }
+    if (a.probe) |x| {
+        const y = b.probe.?;
+        if (!std.mem.eql(u8, x.host, y.host) or x.port != y.port) return false;
+    }
+    if (a.control) |x| {
+        if (!std.mem.eql(u8, x.socket, b.control.?.socket)) return false;
+    }
     for (a.listeners, b.listeners) |x, y| {
         if (!std.mem.eql(u8, x.name, y.name)) return false;
         if (!std.mem.eql(u8, x.host, y.host)) return false;
         if (x.port != y.port) return false;
         if (x.h2c != y.h2c) return false;
-        if ((x.certificates.len == 0) != (y.certificates.len == 0)) return false;
+        if (x.tls and !y.tls) return false;
     }
     return true;
 }

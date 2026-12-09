@@ -1,0 +1,28 @@
+# syntax=docker/dockerfile:1
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS build
+WORKDIR /src
+ARG BUILDARCH
+ARG TARGETARCH
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl xz-utils && rm -rf /var/lib/apt/lists/* && \
+    case "$BUILDARCH" in \
+      amd64) zig_arch=x86_64; zig_sha=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;; \
+      arm64) zig_arch=aarch64; zig_sha=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 ;; \
+      *) echo "unsupported build architecture: $BUILDARCH" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSL "https://ziglang.org/download/0.17.1/zig-${zig_arch}-linux-0.17.1.tar.xz" -o /tmp/zig.tar.xz && \
+    echo "$zig_sha  /tmp/zig.tar.xz" | sha256sum --check - && \
+    mkdir -p /opt/zig && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 && rm /tmp/zig.tar.xz
+ENV PATH="/opt/zig:${PATH}"
+COPY build.zig build.zig.zon ./
+COPY src ./src
+RUN case "$TARGETARCH" in \
+      amd64) target=x86_64-linux-musl ;; \
+      arm64) target=aarch64-linux-musl ;; \
+      *) echo "unsupported container architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac && \
+    zig build -Dtarget="$target" -Doptimize=ReleaseSafe --prefix /out
+
+FROM scratch
+COPY --from=build /out/bin/seimbang-controller /seimbang-controller
+USER 65534:65534
+ENTRYPOINT ["/seimbang-controller"]

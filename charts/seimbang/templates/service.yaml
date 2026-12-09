@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "seimbang.fullname" . }}
+  labels:
+    {{- include "seimbang.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    app.kubernetes.io/name: {{ include "seimbang.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - { name: http, port: {{ .Values.service.httpPort }}, targetPort: http, protocol: TCP }
+    {{- if .Values.gateway.https.enabled }}
+    - { name: https, port: {{ .Values.service.httpsPort }}, targetPort: https, protocol: TCP }
+    {{- end }}

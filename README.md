@@ -16,8 +16,8 @@ Implemented in this revision:
 - Bounded client connections and per-endpoint upstream pools with idle reuse.
 - Atomic reloads: duplicate, stale, conflicting, and invalid generations are
   rejected while the active generation keeps serving.
-- Read-only admin listener with `/livez`, `/readyz`, `/metrics`,
-  `/api/v1/status`, and a dashboard.
+- Loopback admin listener with `/metrics`, `/api/v1/status`, and a dashboard;
+  optional probe listener serves only `/livez` and `/readyz`.
 - Local operator control socket for `reload`, `status`, and `shutdown`.
 - TLS 1.2 and 1.3 on Linux, including SNI certificates, rotation, and verified
   HTTPS to upstreams. ALPN negotiates `h2` or `http/1.1`.
@@ -27,7 +27,16 @@ Implemented in this revision:
   metadata, status trailers, deadlines, cancellation, and health checks.
 - DNS endpoint names resolved through the OS resolver when a new connection is dialed.
 
-The Kubernetes Gateway API controller remains open.
+The separate `seimbang-controller` process translates Gateway, HTTPRoute,
+GRPCRoute, Service, EndpointSlice, authorized TLS Secret, and ReferenceGrant
+state into snapshots over a colocated Unix socket. It uses TLS-verified,
+bearer-authenticated Kubernetes API requests, list/watch recovery, and reports
+`Accepted`, `ResolvedRefs`, and `Programmed` route conditions. The Helm chart
+deploys separate non-root proxy and controller containers and installs the
+Gateway API v1.6.0 Standard CRDs. Gateway API v1.6.0 HTTP and gRPC conformance
+passes on Kubernetes v1.32.5 with zero skips. Luncur/K3s fresh-install and
+repair flows pass; switching the public fresh-install default remains gated on
+release image publication.
 Encoded separators stay literal, so `%2F` never widens a prefix match.
 
 ## License
@@ -74,8 +83,12 @@ Python dependencies in a virtual environment.
 python -m pip install -r tests/interop-requirements.txt
 python tests/http2_interop.py zig-out/bin/seimbang
 python tests/grpc_interop.py zig-out/bin/seimbang
-python tests/soak_release.py --proxy zig-out/bin/seimbang --duration 86400
+python tests/soak_release.py --proxy zig-out/bin/seimbang --duration 7200
 ```
+
+The default release soak runs for two hours and covers HTTP/1.1, TLS, gRPC,
+endpoint and certificate churn, rejected reloads, slow headers, and shutdown.
+Run longer endurance soaks on a dedicated runner when available.
 
 ## Configuration
 
@@ -106,6 +119,7 @@ python tests/soak_release.py --proxy zig-out/bin/seimbang --duration 86400
     "stream_idle_timeout_ms": 60000
   },
   "admin": { "address": "127.0.0.1:9000" },
+  "probe": { "address": "127.0.0.1:9002" },
   "control": { "socket": "127.0.0.1:9001" }
 }
 ```
@@ -121,6 +135,8 @@ python tests/soak_release.py --proxy zig-out/bin/seimbang --duration 86400
   POSIX. TCP binds must be loopback; reload and shutdown are unauthenticated.
 - `admin.address` must also be loopback, because the status and metrics
   listeners have no authentication.
+- `probe.address` may bind beyond loopback because it serves only liveness and
+  readiness responses; it never exposes status, metrics, or configuration.
 
 See `examples/http.json`.
 
@@ -135,9 +151,13 @@ certificate against the endpoint hostname or `server_name` if supplied.
 
 See [the HTTPS example](examples/https.json) and [protocol dependency notes](docs/protocol-dependencies.md).
 
-For cleartext prior-knowledge HTTP/2, set `h2c: true` on a dedicated listener.
-TLS listeners accept both HTTP versions on one port through ALPN. A gRPC route
-can match `grpc_service` and optionally `grpc_method`. Set its upstream
+`packaging/Containerfile` builds Linux amd64 and arm64 images with BuildKit. CI builds both architectures and checks the amd64 image runs the config check as the configured non-root user.
+
+For standalone cleartext prior-knowledge HTTP/2, set `h2c: true` on a dedicated
+listener. Gateway API `HTTP` listeners enable h2c automatically; `HTTPS`
+listeners negotiate HTTP/1.1 or HTTP/2 through ALPN. A generic
+gRPC route sets `grpc_route: true`; a service-specific route sets
+`grpc_service` and may also set `grpc_method`. Set its upstream
 protocol to `h2c` or `h2_tls`. For the latter, `server_name` and optional
 `ca_file` control upstream certificate verification. A gRPC backend group with
 `health.interval_ms` uses the standard `Health/Check` RPC. Set
@@ -153,12 +173,44 @@ seimbang serve --config examples/http.json
 seimbang reload --socket 127.0.0.1:9001
 seimbang status --socket 127.0.0.1:9001
 seimbang shutdown --socket 127.0.0.1:9001
+seimbang serve --config /etc/seimbang/bootstrap.json --managed
 ```
 
 Reload re-reads the configured file and applies it as the next generation.
 Listener addresses, ports, TLS enablement, and the worker count require a
 restart. A rejected candidate leaves the active generation untouched. The
 control commands print JSON on stdout and exit nonzero on rejection.
+
+Managed mode binds the bootstrap listeners and control socket but reports unready and returns `503` on public listeners until the first valid generation arrives. A colocated controller applies a complete versioned JSON snapshot over the configured Unix control socket with `apply <generation> <byte-length>\n` followed by exactly that many JSON bytes. The proxy validates and prepares the snapshot before atomic activation. Unix-socket access is the writer trust boundary, so mount the socket only into the controller and run both processes with the same restricted UID. Managed TLS bindings may carry bounded `cert_pem` and `key_pem` fields. The proxy prepares them in memory and does not need certificate files.
+
+The controller accepts `--api-server`, `--token-file`, `--ca-file`,
+`--gateway-class`, `--proxy-socket`, and the colocated proxy's `--admin-address`.
+The chart grants list/watch on Gateway API, Service, and EndpointSlice resources;
+TLS Secret reads are limited to namespaces named in
+`controller.secretNamespaces`.
+
+## Kubernetes deployment
+
+Install the local chart into a fresh cluster:
+
+```sh
+helm install seimbang ./charts/seimbang --namespace seimbang-system --create-namespace
+```
+
+Chart creates HTTP Gateway and LoadBalancer Service. Enable HTTPS after creating
+a TLS Secret with the chart instructions in [charts/seimbang](charts/seimbang).
+Chart RBAC watches Gateway resources cluster-wide and scopes Secret `get` to the
+configured namespaces. The admin listener has no Service and NetworkPolicy
+restricts it to Seimbang Pods. Enable NetworkPolicy enforcement in the cluster
+CNI. Helm installs CRDs on first install; it does not upgrade or remove them.
+
+See [the Seimbang chart README](charts/seimbang/README.md) for image builds,
+CRD upgrade steps, TLS setup, and K3s ServiceLB requirements.
+
+Pushing a `v*` tag runs the release checks, including the two-hour soak, then
+publishes multi-architecture proxy and controller images, the Helm chart,
+Linux artifacts, checksums, and immutable image digests. The workflow does not
+run until a release tag is pushed.
 
 ## Limits and known gaps
 

@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "seimbang.fullname" . }}
+  labels:
+    {{- include "seimbang.labels" . | nindent 4 }}
+data:
+  config.json: |
+    {
+      "schema_version": 1,
+      "listeners": [
+        {"name":"public-http","address":"0.0.0.0:8080","h2c":true}
+        {{- if .Values.gateway.https.enabled }},
+        {"name":"public-https","address":"0.0.0.0:8443","tls":true}
+        {{- end }}
+      ],
+      "routes": [],
+      "backend_groups": [],
+      "admin": {"address":"127.0.0.1:9000"},
+      "probe": {"address":"0.0.0.0:9001"},
+      "control": {"socket":"/run/seimbang/proxy.sock"}
+    }
