@@ -130,9 +130,14 @@ jobs:
         run: |
           echo "$GH_TOKEN" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           chart_version="${GITHUB_REF_NAME#v}"
-          chart_output="$(helm push "dist/seimbang-${chart_version}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts")"
+          chart_ref="oci://ghcr.io/${{ github.repository_owner }}/charts/seimbang"
+          if chart_output="$(helm pull "$chart_ref" --version "$chart_version" --destination "$RUNNER_TEMP" 2>&1)"; then
+            echo "Reusing published chart ${chart_version}"
+          else
+            chart_output="$(helm push "dist/seimbang-${chart_version}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts" 2>&1)"
+          fi
           echo "$chart_output"
-          chart_digest="$(printf '%s\n' "$chart_output" | sed -n 's/^Digest: //p')"
+          chart_digest="$(printf '%s\n' "$chart_output" | sed -n 's/^Digest: //p' | head -n 1)"
           test -n "$chart_digest"
           echo "chart=ghcr.io/${{ github.repository_owner }}/charts/seimbang@${chart_digest}" >> dist/image-digests.txt
       - name: Create GitHub Release
