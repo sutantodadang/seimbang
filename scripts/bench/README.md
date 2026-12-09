@@ -1,0 +1,48 @@
+# Matched protocol benchmarks
+
+`run.sh` drives one already-running target. Point each implementation at the
+same workload with environment variables named `<TARGET>_URL`, for example
+`SEIMBANG_URL=http://127.0.0.1:8080/`. The target must be configured against an
+equivalent origin and route. Run each target and scenario into its own output
+directory; metadata and raw generator output stay together.
+
+```sh
+SEIMBANG_URL=http://127.0.0.1:8080/ \
+  scripts/bench/run.sh --target seimbang --scenario http1-keepalive --output bench-out/seimbang/http1
+HAPROXY_URL=http://127.0.0.1:8080/ \
+  scripts/bench/run.sh --target haproxy --scenario http1-keepalive --output bench-out/haproxy/http1
+TRAEFIK_URL=http://127.0.0.1:8080/ \
+  scripts/bench/run.sh --target traefik --scenario http1-keepalive --output bench-out/traefik/http1
+```
+
+Supported scenarios:
+
+| Scenario | Generator | Requirements |
+| --- | --- | --- |
+| `http1-keepalive` | h2load, fixed-rate HTTP/1.1, 10 clients | `h2load`; route Host must accept `localhost` |
+| `tls-new-connections` | h2load, fixed TLS connection rate | HTTPS URL and `h2load` |
+| `http2-shared` | h2load, fixed-rate HTTP/2, up to 100 streams/connection | HTTPS URL and `h2load` |
+| `grpc-unary` | grpcio generic client, 32 workers, fixed offered RPC rate | `GRPC_TARGET=host:port`; service `e2e.Echo/Unary` |
+| `grpc-streaming` | grpcio bidi client, 32 streams, fixed offered message rate | `GRPC_TARGET=host:port`; service `e2e.Echo/Duplex` |
+
+Defaults: 100 requests/RPC messages per second for 30 seconds over 10 clients; 25 new TLS
+connections per second. Set `BENCH_RATE`, `BENCH_DURATION`, and `BENCH_CLIENTS`
+for HTTP and gRPC scenarios; `BENCH_RATE` must divide evenly by
+`BENCH_CLIENTS`. Set `BENCH_TLS_HANDSHAKES` to change new-connection load.
+h2load scenarios write per-request `requests.tsv`, raw output, and
+`summary.json` with success/failure counts and p50/p99. Metadata includes tool
+versions, kernel, CPU model, target version, and supplied target/client CPU and
+memory limits (`TARGET_VERSION`, `BENCH_CPU_LIMIT`, `BENCH_MEMORY_LIMIT`,
+`BENCH_CLIENT_CPU_LIMIT`, `BENCH_CLIENT_MEMORY_LIMIT`). Set
+`BENCH_CERT_PROFILE` to record TLS certificate key type and size.
+
+Set `GRPC_TLS=true` for TLS using system roots or `GRPC_CA_FILE=/path/to/ca.pem`
+for a private CA. Install pinned Python requirements from
+`tests/interop-requirements.txt`. `grpc_load.py` reports completed operations,
+errors, operations per second, mean, p50, and p99 latency. Streaming latency
+measures response intervals; unary latency measures each RPC round trip.
+
+Keep load generator and origin resources separate from proxy resources for
+release comparisons. Record CPU affinity, memory limit, kernel, proxy versions,
+and offered load with every repeated run. This helper runs one scenario; it does
+not start or configure HAProxy, Traefik, Kubernetes, or the origin for you.

@@ -4,6 +4,7 @@ const Io = std.Io;
 const net = Io.net;
 const builtin = @import("builtin");
 const linux = builtin.os.tag == .linux;
+const h2_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const zio = if (linux) @import("zio") else void;
 const config = @import("config.zig");
 const config_store = @import("config_store.zig");
@@ -31,13 +32,16 @@ const Ctx = struct {
     pools: *upstream.Pools,
     counters: *telemetry.Counters,
     config_path: []const u8,
+    managed: bool,
+    ready: *std.atomic.Value(bool),
+    applying: std.atomic.Value(bool) = .init(false),
     running: std.atomic.Value(bool) = .init(true),
-    ready: std.atomic.Value(bool) = .init(false),
     active_connections: std.atomic.Value(u32) = .init(0),
     clients: Io.Group = .init,
     max_connections: u32,
     group_count: usize,
     header_timeout_ms: u32,
+    idle_timeout_ms: u32,
     bound: []const admin.BoundListener,
     shutdown: *Io.Semaphore,
     draining: Io.Event = .unset,
@@ -46,7 +50,7 @@ const Ctx = struct {
 pub fn serve(init: std.process.Init, options: ServeOptions) !void {
     const gpa = init.gpa;
 
-    var cfg = try loadConfig(gpa, init.io, options.config_path);
+    var cfg = try loadConfig(gpa, init.io, options.config_path, options.managed);
     const runtime = if (linux) zio.Runtime.init(gpa, .{ .executors = .exact(@intCast(cfg.workers)) }) catch |err| {
         cfg.deinit();
         return err;
@@ -97,7 +101,7 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
         errdefer gpa.free(address_text);
         try bound.ensureUnusedCapacity(gpa, 1);
         try servers.ensureUnusedCapacity(gpa, 1);
-        bound.appendAssumeCapacity(.{ .name = name, .address = address_text });
+        bound.appendAssumeCapacity(.{ .name = name, .address = address_text, .tls = listener.tls, .h2c = listener.h2c });
         servers.appendAssumeCapacity(server);
     }
 
@@ -111,9 +115,12 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
         .pools = &pools,
         .counters = &counters,
         .config_path = options.config_path,
+        .managed = options.managed,
+        .ready = &ready,
         .max_connections = snap.config.limits.max_connections,
         .group_count = snap.config.groups.len,
         .header_timeout_ms = snap.config.limits.header_timeout_ms,
+        .idle_timeout_ms = snap.config.limits.idle_timeout_ms,
         .bound = bound.items,
         .shutdown = &shutdown_sem,
     };
@@ -133,6 +140,16 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
         };
     }
     defer if (admin_server) |*s| s.deinit(io);
+
+    var probe_server: ?net.Server = null;
+    if (snap.config.probe) |p| {
+        const address = net.IpAddress.parse(p.host, p.port) catch return error.InvalidProbeAddress;
+        probe_server = address.listen(io, .{ .kernel_backlog = 32, .reuse_address = builtin.os.tag != .windows }) catch |err| {
+            std.log.err("probe listener failed to bind: {t}", .{err});
+            return err;
+        };
+    }
+    defer if (probe_server) |*s| s.deinit(io);
 
     var control: ?ControlListener = null;
     const control_path = if (snap.config.control) |c| try gpa.dupe(u8, c.socket) else null;
@@ -158,8 +175,9 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
         }
     }
     if (admin_server) |*server| try listeners.concurrent(io, adminLoopThread, .{ io, server, &admin_state, &ctx });
+    if (probe_server) |*server| try listeners.concurrent(io, probeHttpLoopThread, .{ io, server, &ready, &ctx });
     try listeners.concurrent(io, probeLoop, .{&ctx});
-    ready.store(true, .release);
+    if (!options.managed) ready.store(true, .release);
     if (control) |*listener| try listeners.concurrent(io, controlLoopThread, .{ listener, &ctx });
     std.log.info("Seimbang serving generation 1 on {d} listener(s)", .{bound.items.len});
 
@@ -176,10 +194,10 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
     std.log.info("Seimbang stopped", .{});
 }
 
-fn loadConfig(gpa: std.mem.Allocator, io: Io, path: []const u8) !config.Config {
+fn loadConfig(gpa: std.mem.Allocator, io: Io, path: []const u8, managed: bool) !config.Config {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
     defer gpa.free(bytes);
-    return config.parse(gpa, bytes);
+    return if (managed) config.parseManaged(gpa, bytes) else config.parse(gpa, bytes);
 }
 
 /// Bounded standalone active health checks. One thread probes endpoints that
@@ -259,7 +277,7 @@ fn listenerLoop(ctx: *Ctx, server: *net.Server, listener_index: usize) void {
             _ = ctx.active_connections.fetchSub(1, .monotonic);
             _ = ctx.counters.active_connections.store(active - 1, .monotonic);
             _ = ctx.counters.refused_connections.fetchAdd(1, .monotonic);
-            refuse(io, stream);
+            refuse(ctx, listener_index, io, stream);
             continue;
         }
         ctx.clients.concurrent(io, clientThread, .{ ctx, listener_index, stream }) catch {
@@ -279,8 +297,12 @@ fn adminClientThread(io: Io, stream: net.Stream, state: *admin.State) void {
     admin.handleConnection(io, stream, state) catch {};
 }
 
-fn controlClientThread(ctx: *Ctx, stream: net.Stream) void {
-    handleControl(ctx, stream) catch {};
+fn probeClientThread(io: Io, stream: net.Stream, ready: *std.atomic.Value(bool)) void {
+    admin.handleProbeConnection(io, stream, ready) catch {};
+}
+
+fn controlClientThread(ctx: *Ctx, stream: net.Stream, trusted: bool) void {
+    handleControl(ctx, stream, trusted) catch {};
 }
 
 fn adminLoopThread(io: Io, server: *net.Server, state: *admin.State, ctx: *Ctx) void {
@@ -293,18 +315,36 @@ fn adminLoopThread(io: Io, server: *net.Server, state: *admin.State, ctx: *Ctx) 
     }
 }
 
-fn controlLoopThread(listener: *ControlListener, ctx: *Ctx) void {
-    const io = ctx.io;
+fn probeHttpLoopThread(io: Io, server: *net.Server, ready: *std.atomic.Value(bool), ctx: *Ctx) void {
     while (ctx.running.load(.acquire)) {
-        const stream = listener.accept(io) catch {
+        const stream = server.accept(io) catch {
             if (!ctx.running.load(.acquire)) return;
             continue;
         };
-        ctx.clients.concurrent(io, controlClientThread, .{ ctx, stream }) catch stream.close(io);
+        ctx.clients.concurrent(io, probeClientThread, .{ io, stream, ready }) catch stream.close(io);
     }
 }
 
-fn refuse(io: Io, stream: net.Stream) void {
+fn controlLoopThread(listener: *ControlListener, ctx: *Ctx) void {
+    const io = ctx.io;
+    while (ctx.running.load(.acquire)) {
+        const accepted = listener.accept(io) catch {
+            if (!ctx.running.load(.acquire)) return;
+            continue;
+        };
+        ctx.clients.concurrent(io, controlClientThread, .{ ctx, accepted.stream, accepted.trusted }) catch accepted.stream.close(io);
+    }
+}
+
+fn refuse(ctx: *Ctx, listener_index: usize, io: Io, stream: net.Stream) void {
+    const snap = ctx.store.acquire();
+    const listener = snap.config.listeners[listener_index];
+    const can_reply = !listener.tls and !listener.h2c;
+    ctx.store.release(snap);
+    if (!can_reply) {
+        stream.close(io);
+        return;
+    }
     var conn = http1.Conn.init(io, stream);
     defer stream.close(io);
     conn.sendSimple(503, "Service Unavailable", "connection limit reached\n", false, .{ .duration = .{ .raw = Io.Duration.fromSeconds(1), .clock = .awake } });
@@ -319,16 +359,28 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
         _ = ctx.counters.active_connections.store(remaining, .monotonic);
     }
     var h2_mode = false;
+    var detect_h2c = false;
     var idle_ms = ctx.header_timeout_ms;
     {
         const snap = ctx.store.acquire();
         defer ctx.store.release(snap);
-        h2_mode = snap.config.listeners[listener_index].h2c;
+        const listener = snap.config.listeners[listener_index];
+        detect_h2c = listener.h2c;
         idle_ms = snap.config.limits.stream_idle_timeout_ms;
-        if (snap.config.listeners[listener_index].certificates.len != 0) {
+        if (listener.tls) {
+            if (listener.certificates.len == 0) return;
             client.transport = tls.Transport.accept(ctx.allocator, io, stream, &snap.tls_material, listener_index, ms(snap.config.limits.header_timeout_ms)) catch return;
             h2_mode = client.transport.?.negotiated_h2;
         }
+    }
+    if (detect_h2c) h2_mode = client.matchesPrefix(h2_preface, ms(ctx.header_timeout_ms)) catch false;
+    if (!ctx.ready.load(.acquire)) {
+        if (linux and h2_mode) {
+            serveHttp2(ctx, listener_index, &client, idle_ms) catch {};
+        } else {
+            client.sendSimple(503, "Service Unavailable", "proxy not ready\n", false, ms(ctx.header_timeout_ms));
+        }
+        return;
     }
     if (linux and h2_mode) {
         serveHttp2(ctx, listener_index, &client, idle_ms) catch {};
@@ -337,16 +389,19 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
     var selection = route.SelectionState.init(ctx.allocator, ctx.group_count) catch return;
     defer selection.deinit(ctx.allocator);
 
+    var first_request = true;
     while (ctx.running.load(.acquire)) {
         const header_timeout = ms(ctx.header_timeout_ms);
+        const request_timeout = if (first_request) header_timeout else ms(ctx.idle_timeout_ms);
 
-        const req = client.readRequest(header_timeout) catch |err| {
+        const req = client.readRequest(request_timeout) catch |err| {
             switch (err) {
-                error.Timeout => client.sendSimple(408, "Request Timeout", "request timeout\n", false, header_timeout),
-                else => client.sendSimple(400, "Bad Request", "malformed request\n", false, header_timeout),
+                error.Timeout => client.sendSimple(408, "Request Timeout", "request timeout\n", false, request_timeout),
+                else => client.sendSimple(400, "Bad Request", "malformed request\n", false, request_timeout),
             }
             return;
         } orelse return;
+        first_request = false;
         _ = ctx.counters.onRequest();
 
         const snap = ctx.store.acquire();
@@ -364,12 +419,37 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
             return;
         };
 
-        const route_id = snap.table.match(listener_index, .{ .host = host, .path = req.path }) orelse {
+        var header_keys: [http1.max_headers]route.HeaderKey = undefined;
+        for (req.headers, 0..) |header, index| header_keys[index] = .{ .name = header.name, .value = header.value };
+        const route_id = snap.table.match(listener_index, .{ .host = host, .path = req.path, .headers = header_keys[0..req.headers.len] }) orelse {
             client.sendSimple(404, "Not Found", "no route\n", req.keep_alive, header_timeout);
             if (!req.keep_alive) return;
             continue;
         };
         const selected_route = snap.config.routes[route_id];
+        if (selected_route.redirect) |redirect| {
+            const scheme = if (snap.config.listeners[listener_index].tls) "https" else "http";
+            const location = std.fmt.allocPrint(ctx.allocator, "{s}://{s}{s}", .{ scheme, redirect.hostname, req.target }) catch {
+                client.sendSimple(500, "Internal Server Error", "redirect allocation failed\n", false, header_timeout);
+                return;
+            };
+            defer ctx.allocator.free(location);
+            client.sendRedirect(redirect.status_code, location, req.keep_alive, header_timeout);
+            _ = ctx.counters.onResponse(redirect.status_code);
+            if (!req.keep_alive) return;
+            continue;
+        }
+        var request_header_arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer request_header_arena.deinit();
+        const request_headers: []const http1.Header = if (selected_route.request_header_modifier) |modifier|
+            http1.applyHeaderModifier(request_header_arena.allocator(), req.headers, modifier) catch {
+                client.sendSimple(431, "Request Header Fields Too Large", "request header modifier exceeded limits\n", req.keep_alive, header_timeout);
+                if (!req.keep_alive) return;
+                continue;
+            }
+        else
+            req.headers;
+        const upgrade_protocol = http1.upgradeProtocol(request_headers);
         snap.registry.tick(nowNs(io));
         selection.bind(ctx.allocator, snap.generation, snap.config.groups.len) catch {
             client.sendSimple(503, "Service Unavailable", "selection capacity\n", req.keep_alive, header_timeout);
@@ -379,7 +459,8 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
         const ref: route.EndpointRef = switch (route.select(&selection, snap.config.groups, selected_route.backends, &snap.registry, nowNs(io))) {
             .endpoint => |ep| ep,
             .unavailable => {
-                client.sendSimple(503, "Service Unavailable", "no eligible endpoint\n", req.keep_alive, header_timeout);
+                const status: u16 = if (selected_route.backends.len == 0) 500 else 503;
+                client.sendSimple(status, if (status == 500) "Internal Server Error" else "Service Unavailable", "no eligible endpoint\n", req.keep_alive, header_timeout);
                 if (!req.keep_alive) return;
                 continue;
             },
@@ -425,7 +506,7 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
         const conn = maybe_conn.?;
         var peer_buf: [64]u8 = undefined;
         const peer = peerText(stream, &peer_buf);
-        http1.writeRequestHead(&conn.conn, req.method, req.target, req.headers, peer, if (client.transport == null) "http" else "https", header_timeout) catch {
+        http1.writeRequestHead(&conn.conn, req.method, req.target, request_headers, peer, if (client.transport == null) "http" else "https", upgrade_protocol, header_timeout) catch {
             upstreamFailed(ctx, snap, ref, &client, 502, "upstream write failed\n", header_timeout);
             return;
         };
@@ -452,7 +533,28 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
                 }
                 return;
             };
-            http1.writeFilteredHead(&client, resp.status_line, resp.headers, "", resp.upgrade, header_timeout) catch return;
+            if (resp.status == 101) {
+                const response_upgrade = http1.upgradeProtocol(resp.headers);
+                if (upgrade_protocol == null or response_upgrade == null or !std.ascii.eqlIgnoreCase(upgrade_protocol.?, response_upgrade.?)) {
+                    _ = ctx.counters.onResponse(502);
+                    client.sendSimple(502, "Bad Gateway", "invalid upstream upgrade\n", false, header_timeout);
+                    return;
+                }
+            }
+            var response_header_arena = std.heap.ArenaAllocator.init(ctx.allocator);
+            const response_headers: []const http1.Header = if (selected_route.response_header_modifier) |modifier|
+                http1.applyHeaderModifier(response_header_arena.allocator(), resp.headers, modifier) catch {
+                    response_header_arena.deinit();
+                    upstreamFailed(ctx, snap, ref, &client, 502, "upstream header modifier exceeded limits\n", header_timeout);
+                    return;
+                }
+            else
+                resp.headers;
+            http1.writeFilteredHead(&client, resp.status_line, response_headers, "", resp.upgrade, header_timeout) catch {
+                response_header_arena.deinit();
+                return;
+            };
+            response_header_arena.deinit();
             _ = ctx.counters.onResponse(resp.status);
             if (resp.status == 101) {
                 websocketPump(io, &client, &conn.conn, limits.stream_idle_timeout_ms);
@@ -512,6 +614,7 @@ const H2Routes = struct {
         ctx.counters.onRequest();
         const fields = first.fields;
         const native = grpc.isGrpc(grpc.header(fields, "content-type") orelse "");
+        if (!ctx.ready.load(.acquire)) return self.respond(client, native, 503, .unavailable);
         const method = grpc.header(fields, ":method") orelse "";
         const authority = grpc.header(fields, ":authority") orelse grpc.header(fields, "host") orelse "";
         const target = grpc.header(fields, ":path") orelse "";
@@ -521,7 +624,10 @@ const H2Routes = struct {
         if (!http1.isToken(method) or path.len == 0 or path[0] != '/' or !route.validPathEncoding(path) or std.mem.indexOfAny(u8, target, " \t\r\n") != null) {
             return self.respond(client, native, 400, .invalid_argument);
         }
-        var request: route.RequestKey = .{ .host = host, .path = path };
+        if (fields.len > http1.max_headers) return self.respond(client, native, 431, .resource_exhausted);
+        var header_keys: [http1.max_headers]route.HeaderKey = undefined;
+        for (fields, 0..) |header, index| header_keys[index] = .{ .name = header.name, .value = header.value };
+        var request: route.RequestKey = .{ .host = host, .path = path, .headers = header_keys[0..fields.len] };
         var deadline_at: ?Io.Clock.Timestamp = null;
         if (native) {
             var rpc = std.mem.splitScalar(u8, path[1..], '/');
@@ -543,9 +649,23 @@ const H2Routes = struct {
         defer if (pinned) ctx.store.release(snap);
         const limits = snap.config.limits;
         const id = snap.table.match(self.listener, request) orelse return self.respond(client, native, 404, .unimplemented);
+        const selected_route = snap.config.routes[id];
+        var modifier_arena: std.heap.ArenaAllocator = .init(ctx.allocator);
+        defer modifier_arena.deinit();
+        if (selected_route.redirect) |redirect| {
+            const scheme = grpc.header(fields, ":scheme") orelse "http";
+            const location = try std.fmt.allocPrint(modifier_arena.allocator(), "{s}://{s}{s}", .{ scheme, redirect.hostname, target });
+            var status_buf: [3]u8 = undefined;
+            const status = try std.fmt.bufPrint(&status_buf, "{d:0>3}", .{redirect.status_code});
+            try client.sendHeaders(&.{ .{ .name = ":status", .value = status }, .{ .name = "location", .value = location } }, true);
+            ctx.counters.onResponse(redirect.status_code);
+            return;
+        }
+        const request_modifier = cloneHeaderModifier(modifier_arena.allocator(), selected_route.request_header_modifier) catch return self.respond(client, native, 503, .resource_exhausted);
+        const response_modifier = cloneHeaderModifier(modifier_arena.allocator(), selected_route.response_header_modifier) catch return self.respond(client, native, 503, .resource_exhausted);
         const ref = switch (self.select(snap, id) catch return self.respond(client, native, 503, .resource_exhausted)) {
             .endpoint => |endpoint| endpoint,
-            .unavailable => return self.respond(client, native, 503, .unavailable),
+            .unavailable => return self.respond(client, native, if (selected_route.backends.len == 0) 500 else 503, .unavailable),
         };
         const group = snap.config.groups[ref.group];
         const protocol = group.protocol;
@@ -592,7 +712,7 @@ const H2Routes = struct {
         const status = (if (h2_upstream)
             grpc.forward(client, &origin.conn, first, if (protocol == .h2_tls) "https" else "http", peer, public_scheme, limits.stream_idle_timeout_ms, deadline_at, native)
         else
-            http2_http1.forward(client, &origin.conn, first, method, target, authority, peer, public_scheme, ms(limits.stream_idle_timeout_ms))) catch |err| {
+            http2_http1.forward(client, &origin.conn, first, method, target, authority, peer, public_scheme, request_modifier, response_modifier, ms(limits.stream_idle_timeout_ms))) catch |err| {
             if (err == error.Canceled or client.isCanceled()) return;
             _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
             return self.respond(client, native, if (err == error.Timeout) 504 else 502, if (err == error.Timeout and deadline_at != null) .deadline_exceeded else .unavailable);
@@ -616,6 +736,23 @@ const H2Routes = struct {
         self.ctx.counters.onResponse(status);
     }
 };
+
+fn cloneHeaderModifier(allocator: std.mem.Allocator, value: ?config.HeaderModifier) !?config.HeaderModifier {
+    const modifier = value orelse return null;
+    const add = try allocator.dupe(config.HeaderField, modifier.add);
+    for (add, modifier.add) |*copy, field| {
+        copy.name = try allocator.dupe(u8, field.name);
+        copy.value = try allocator.dupe(u8, field.value);
+    }
+    const set = try allocator.dupe(config.HeaderField, modifier.set);
+    for (set, modifier.set) |*copy, field| {
+        copy.name = try allocator.dupe(u8, field.name);
+        copy.value = try allocator.dupe(u8, field.value);
+    }
+    const remove = try allocator.alloc([]const u8, modifier.remove.len);
+    for (remove, modifier.remove) |*copy, name| copy.* = try allocator.dupe(u8, name);
+    return .{ .add = add, .set = set, .remove = remove };
+}
 
 fn dialHttp2(ctx: *Ctx, client: *http2.Stream, endpoint: config.Endpoint, timeout_ms: u32, policy: ?tls.UpstreamPolicy) !*upstream.Connection {
     const Result = union(enum) { connected: anyerror!*upstream.Connection, disconnected: Io.Cancelable!void };
@@ -743,6 +880,7 @@ const ControlListener = struct {
         }
         if (builtin.os.tag == .windows) return error.UnsupportedControlSocket;
         const address = net.UnixAddress.init(socket) catch return error.InvalidControlSocket;
+        try removeStaleControlSocket(io, address, socket);
         return .{ .unix = .{ .server = try address.listen(io, .{ .kernel_backlog = 8 }), .path = socket } };
     }
 
@@ -755,14 +893,34 @@ const ControlListener = struct {
         self.* = undefined;
     }
 
-    fn accept(self: *ControlListener, io: Io) !net.Stream {
-        if (self.tcp) |*s| return s.accept(io);
-        if (self.unix) |*u| return u.server.accept(io);
+    const Accepted = struct { stream: net.Stream, trusted: bool };
+
+    fn accept(self: *ControlListener, io: Io) !Accepted {
+        if (self.tcp) |*s| return .{ .stream = try s.accept(io), .trusted = false };
+        if (self.unix) |*u| return .{ .stream = try u.server.accept(io), .trusted = true };
         return error.NoControlListener;
     }
 };
 
-fn handleControl(ctx: *Ctx, stream: net.Stream) Io.Cancelable!void {
+fn removeStaleControlSocket(io: Io, address: net.UnixAddress, path: []const u8) !void {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (stat.kind != .unix_domain_socket) return error.ControlSocketPathOccupied;
+
+    const existing = address.connect(io) catch |err| switch (err) {
+        error.ConnectionRefused, error.FileNotFound => {
+            try std.Io.Dir.cwd().deleteFile(io, path);
+            return;
+        },
+        else => return err,
+    };
+    existing.close(io);
+    return error.AddressInUse;
+}
+
+fn handleControl(ctx: *Ctx, stream: net.Stream, trusted: bool) Io.Cancelable!void {
     const io = ctx.io;
     defer stream.close(io);
     var conn = http1.Conn.init(io, stream);
@@ -788,12 +946,12 @@ fn handleControl(ctx: *Ctx, stream: net.Stream) Io.Cancelable!void {
         break :blk std.mem.trim(u8, line_buf[0..len], " \t\r");
     };
 
-    var reply: [2048]u8 = undefined;
+    var reply: [16 * 1024]u8 = undefined;
     var w = Io.Writer.fixed(&reply);
     if (std.mem.eql(u8, command, "reload")) {
         const active = ctx.store.status().active_generation;
         const next = active + 1;
-        var cfg = loadConfig(ctx.allocator, io, ctx.config_path) catch {
+        var cfg = loadConfig(ctx.allocator, io, ctx.config_path, ctx.managed) catch {
             const escaped = escapeJson(config.lastError());
             ctx.store.rejectInvalid(next, config.lastError());
             _ = ctx.counters.config_rejections.fetchAdd(1, .monotonic);
@@ -826,13 +984,84 @@ fn handleControl(ctx: *Ctx, stream: net.Stream) Io.Cancelable!void {
             },
         }
         conn.writeAll(&.{w.buffered()}, timeout) catch {};
+    } else if (std.mem.startsWith(u8, command, "apply ")) {
+        if (!ctx.managed or !trusted) {
+            conn.writeAll(&.{"{\"ok\":false,\"error\":\"managed Unix socket required\"}\n"}, timeout) catch {};
+            return;
+        }
+        if (ctx.applying.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
+            conn.writeAll(&.{"{\"ok\":false,\"error\":\"snapshot apply already in progress\"}\n"}, timeout) catch {};
+            return;
+        }
+        defer ctx.applying.store(false, .release);
+        var parts = std.mem.tokenizeScalar(u8, command, ' ');
+        _ = parts.next();
+        const generation_text = parts.next() orelse return;
+        const length_text = parts.next() orelse return;
+        if (parts.next() != null) return;
+        const generation = std.fmt.parseInt(config_store.Generation, generation_text, 10) catch return;
+        const length = std.fmt.parseInt(usize, length_text, 10) catch return;
+        if (length == 0 or length > 1 << 20) {
+            conn.writeAll(&.{"{\"ok\":false,\"error\":\"snapshot size invalid\"}\n"}, timeout) catch {};
+            return;
+        }
+        const bytes = readControlPayload(ctx.allocator, &conn, length) catch return;
+        defer ctx.allocator.free(bytes);
+        defer std.crypto.secureZero(u8, bytes);
+        var cfg = (if (ctx.managed) config.parseManaged(ctx.allocator, bytes) else config.parse(ctx.allocator, bytes)) catch {
+            const reason = config.lastError();
+            ctx.store.rejectInvalid(generation, reason);
+            _ = ctx.counters.config_rejections.fetchAdd(1, .monotonic);
+            w.print("{{\"ok\":false,\"generation\":{d},\"error\":\"{s}\"}}\n", .{ generation, escapeJson(reason) }) catch {};
+            conn.writeAll(&.{w.buffered()}, timeout) catch {};
+            return;
+        };
+        const candidate = config_store.Snapshot.create(ctx.allocator, io, cfg, generation) catch |err| {
+            cfg.deinit();
+            ctx.store.rejectInvalid(generation, @errorName(err));
+            _ = ctx.counters.config_rejections.fetchAdd(1, .monotonic);
+            w.print("{{\"ok\":false,\"generation\":{d},\"error\":\"{s}\"}}\n", .{ generation, @errorName(err) }) catch {};
+            conn.writeAll(&.{w.buffered()}, timeout) catch {};
+            return;
+        };
+        switch (ctx.store.apply(candidate)) {
+            .applied => |g| {
+                ctx.ready.store(true, .release);
+                w.print("{{\"ok\":true,\"generation\":{d}}}\n", .{g}) catch {};
+            },
+            .duplicate => |g| {
+                candidate.destroy(ctx.allocator);
+                ctx.ready.store(true, .release);
+                w.print("{{\"ok\":true,\"generation\":{d},\"duplicate\":true}}\n", .{g}) catch {};
+            },
+            .stale => |g| {
+                candidate.destroy(ctx.allocator);
+                w.print("{{\"ok\":false,\"generation\":{d},\"error\":\"stale generation\"}}\n", .{g}) catch {};
+            },
+            .rejected => |r| {
+                candidate.destroy(ctx.allocator);
+                _ = ctx.counters.config_rejections.fetchAdd(1, .monotonic);
+                w.print("{{\"ok\":false,\"generation\":{d},\"error\":\"{s}\"}}\n", .{ r.active_generation, escapeJson(r.reason) }) catch {};
+            },
+        }
+        conn.writeAll(&.{w.buffered()}, timeout) catch {};
     } else if (std.mem.eql(u8, command, "status")) {
         const status = ctx.store.status();
-        w.print("{{\"ok\":true,\"generation\":{d},\"rejected\":{s},\"reason\":\"{s}\"}}\n", .{
+        w.print("{{\"ok\":true,\"ready\":{s},\"generation\":{d},\"rejected\":{s},\"reason\":\"{s}\",\"listeners\":[", .{
+            if (ctx.ready.load(.acquire)) "true" else "false",
             status.active_generation,
             if (status.rejected) "true" else "false",
             escapeJson(status.reason()),
         }) catch {};
+        for (ctx.bound, 0..) |listener, index| {
+            if (index != 0) w.writeByte(',') catch {};
+            w.writeAll("{\"name\":") catch {};
+            admin.writeJsonString(&w, listener.name) catch {};
+            w.writeAll(",\"address\":") catch {};
+            admin.writeJsonString(&w, listener.address) catch {};
+            w.print(",\"tls\":{s},\"h2c\":{s}}}", .{ if (listener.tls) "true" else "false", if (listener.h2c) "true" else "false" }) catch {};
+        }
+        w.writeAll("]}\n") catch {};
         conn.writeAll(&.{w.buffered()}, timeout) catch {};
     } else if (std.mem.eql(u8, command, "shutdown")) {
         conn.writeAll(&.{"{\"ok\":true}\n"}, timeout) catch {};
@@ -841,6 +1070,20 @@ fn handleControl(ctx: *Ctx, stream: net.Stream) Io.Cancelable!void {
     } else {
         conn.writeAll(&.{"{\"ok\":false,\"error\":\"unknown command\"}\n"}, timeout) catch {};
     }
+}
+
+fn readControlPayload(allocator: std.mem.Allocator, conn: *http1.Conn, length: usize) ![]u8 {
+    const payload = try allocator.alloc(u8, length);
+    errdefer allocator.free(payload);
+    var offset: usize = 0;
+    while (offset < length) {
+        const chunk = try conn.next(.none) orelse return error.TruncatedControlPayload;
+        const take = @min(chunk.len, length - offset);
+        @memcpy(payload[offset .. offset + take], chunk[0..take]);
+        conn.consume(take);
+        offset += take;
+    }
+    return payload;
 }
 
 /// Escapes control-relevant characters for the bounded JSON replies above.

@@ -10,6 +10,99 @@ const Bundle = std.crypto.Certificate.Bundle;
 const supported = builtin.os.tag == .linux;
 const Pair = if (supported) engine.config.CertKeyPair else void;
 
+const rsa_pkcs1_begin = "-----BEGIN RSA PRIVATE KEY-----";
+const rsa_pkcs1_end = "-----END RSA PRIVATE KEY-----";
+const pkcs8_begin = "-----BEGIN PRIVATE KEY-----";
+const pkcs8_end = "-----END PRIVATE KEY-----";
+const rsa_algorithm_identifier = [_]u8{ 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00 };
+
+fn derLengthSize(length: usize) usize {
+    if (length < 128) return 1;
+    var bytes: usize = 0;
+    var remaining = length;
+    while (remaining != 0) : (remaining >>= 8) bytes += 1;
+    return bytes + 1;
+}
+
+fn appendDerLength(output: *std.ArrayList(u8), allocator: Allocator, length: usize) !void {
+    if (length < 128) return output.append(allocator, @intCast(length));
+    var bytes: [@sizeOf(usize)]u8 = undefined;
+    var count: usize = 0;
+    var remaining = length;
+    while (remaining != 0) : (remaining >>= 8) {
+        bytes[count] = @truncate(remaining);
+        count += 1;
+    }
+    try output.append(allocator, 0x80 | @as(u8, @intCast(count)));
+    while (count != 0) {
+        count -= 1;
+        try output.append(allocator, bytes[count]);
+    }
+}
+
+fn normalizePrivateKeyPem(allocator: Allocator, pem: []const u8) ![]u8 {
+    const trimmed = std.mem.trimStart(u8, pem, " \r\n\t");
+    if (!std.mem.startsWith(u8, trimmed, rsa_pkcs1_begin)) return try allocator.dupe(u8, pem);
+    if (pem.len > 16 * 1024) return error.PrivateKeyTooLarge;
+    const begin = std.mem.indexOf(u8, trimmed, rsa_pkcs1_begin).? + rsa_pkcs1_begin.len;
+    const end = std.mem.indexOfPos(u8, trimmed, begin, rsa_pkcs1_end) orelse return error.InvalidRsaPrivateKeyPem;
+    const encoded = std.mem.trim(u8, trimmed[begin..end], " \r\n\t");
+    const decoder = std.base64.standard.decoderWithIgnore(" \r\n\t");
+    const raw = try allocator.alloc(u8, decoder.calcSizeUpperBound(encoded.len));
+    defer {
+        std.crypto.secureZero(u8, raw);
+        allocator.free(raw);
+    }
+    const raw_len = decoder.decode(raw, encoded) catch return error.InvalidRsaPrivateKeyPem;
+    const pkcs1 = raw[0..raw_len];
+
+    var der: std.ArrayList(u8) = .empty;
+    defer {
+        std.crypto.secureZero(u8, der.items);
+        der.deinit(allocator);
+    }
+    const version = [_]u8{ 0x02, 0x01, 0x00 };
+    const octet_header_len = 1 + derLengthSize(pkcs1.len);
+    const contents_len = version.len + rsa_algorithm_identifier.len + octet_header_len + pkcs1.len;
+    try der.append(allocator, 0x30);
+    try appendDerLength(&der, allocator, contents_len);
+    try der.appendSlice(allocator, &version);
+    try der.appendSlice(allocator, &rsa_algorithm_identifier);
+    try der.append(allocator, 0x04);
+    try appendDerLength(&der, allocator, pkcs1.len);
+    try der.appendSlice(allocator, pkcs1);
+
+    const encoded_pkcs8 = try allocator.alloc(u8, std.base64.standard.Encoder.calcSize(der.items.len));
+    defer allocator.free(encoded_pkcs8);
+    _ = std.base64.standard.Encoder.encode(encoded_pkcs8, der.items);
+    var output: std.ArrayList(u8) = .empty;
+    errdefer {
+        std.crypto.secureZero(u8, output.items);
+        output.deinit(allocator);
+    }
+    try output.appendSlice(allocator, pkcs8_begin);
+    try output.append(allocator, '\n');
+    for (encoded_pkcs8, 0..) |byte, index| {
+        try output.append(allocator, byte);
+        if ((index + 1) % 64 == 0) try output.append(allocator, '\n');
+    }
+    if (encoded_pkcs8.len % 64 != 0) try output.append(allocator, '\n');
+    try output.appendSlice(allocator, pkcs8_end);
+    try output.append(allocator, '\n');
+    return try output.toOwnedSlice(allocator);
+}
+
+test "traditional RSA private key PEM is wrapped as PKCS8" {
+    const pem = "-----BEGIN RSA PRIVATE KEY-----\nMAA=\n-----END RSA PRIVATE KEY-----\n";
+    const normalized = try normalizePrivateKeyPem(std.testing.allocator, pem);
+    defer {
+        std.crypto.secureZero(u8, normalized);
+        std.testing.allocator.free(normalized);
+    }
+    try std.testing.expect(std.mem.startsWith(u8, normalized, pkcs8_begin));
+    try std.testing.expect(std.mem.endsWith(u8, normalized, pkcs8_end ++ "\n"));
+}
+
 pub const UpstreamPolicy = struct {
     roots: Bundle,
     name: []const u8,
@@ -23,7 +116,7 @@ pub const Material = struct {
     listeners: [][]Binding,
     roots: []?Bundle,
 
-    pub fn prepare(allocator: Allocator, io: Io, cfg: *const config.Config) !Material {
+    pub fn prepare(allocator: Allocator, io: Io, cfg: *config.Config) !Material {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -40,15 +133,32 @@ pub const Material = struct {
                 continue;
             }
             for (listener.certificates, bindings.*) |file, *entry| {
-                const cert_pem = try dir.readFileAlloc(io, file.cert_file, allocator, .limited(16 * 1024));
+                const cert_pem = if (file.cert_pem) |pem|
+                    try allocator.dupe(u8, pem)
+                else
+                    try dir.readFileAlloc(io, file.cert_file.?, allocator, .limited(16 * 1024));
                 defer allocator.free(cert_pem);
-                const key_pem = try dir.readFileAlloc(io, file.key_file, allocator, .limited(16 * 1024));
+                const raw_key_pem = if (file.key_pem) |pem|
+                    try allocator.dupe(u8, pem)
+                else
+                    try dir.readFileAlloc(io, file.key_file.?, allocator, .limited(16 * 1024));
+                if (file.key_pem) |pem| std.crypto.secureZero(u8, pem);
+                defer {
+                    std.crypto.secureZero(u8, raw_key_pem);
+                    allocator.free(raw_key_pem);
+                }
+                const key_pem = try normalizePrivateKeyPem(allocator, raw_key_pem);
                 defer {
                     std.crypto.secureZero(u8, key_pem);
                     allocator.free(key_pem);
                 }
                 const pair = try Pair.fromPem(a, cert_pem, key_pem);
-                try validatePair(io, &pair, file.host);
+                validatePair(io, &pair, if (file.verify_hostname) file.host else null) catch |err| {
+                    if (err == error.CertificateHostMismatch) {
+                        std.log.warn("TLS certificate does not match configured host {s}", .{file.host orelse "<default>"});
+                    }
+                    return err;
+                };
                 entry.* = .{ .host = file.host, .key_pair = pair };
             }
         }
@@ -114,10 +224,10 @@ const ServerSelection = struct {
 
     fn certificate(ctx: ?*anyopaque, hostname: []const u8) ?*Pair {
         const self: *ServerSelection = @ptrCast(@alignCast(ctx.?));
-        for (self.entries[1..]) |*entry| {
-            if (std.ascii.eqlIgnoreCase(entry.host.?, hostname)) return &entry.key_pair;
+        for (self.entries) |*entry| {
+            if (entry.host) |host| if (certificateHostMatches(host, hostname)) return &entry.key_pair;
         }
-        return null;
+        return if (self.entries.len != 0 and self.entries[0].host == null) &self.entries[0].key_pair else null;
     }
 
     fn alpn(ctx: ?*anyopaque, _: []const u8, offered: []const []const u8) ?[]const u8 {
@@ -131,6 +241,14 @@ const ServerSelection = struct {
         return null;
     }
 };
+
+fn certificateHostMatches(pattern: []const u8, hostname: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(pattern, hostname)) return true;
+    if (!std.mem.startsWith(u8, pattern, "*.")) return false;
+    const suffix = pattern[1..];
+    if (hostname.len <= suffix.len or !std.ascii.eqlIgnoreCase(hostname[hostname.len - suffix.len ..], suffix)) return false;
+    return std.mem.indexOfScalar(u8, hostname[0 .. hostname.len - suffix.len], '.') == null;
+}
 
 pub const Transport = struct {
     allocator: Allocator,

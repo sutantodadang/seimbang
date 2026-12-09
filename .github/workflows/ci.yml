@@ -14,14 +14,27 @@ jobs:
           version: 0.17.1
       - run: zig build test
       - run: zig build test-proxy
+      - run: zig build -Doptimize=ReleaseSafe
+      - name: Install Prometheus promtool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y prometheus
+      - name: Verify systemd unit
+        run: |
+          sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin seimbang
+          sudo install -D -m 0755 zig-out/bin/seimbang /usr/local/bin/seimbang
+          sudo systemd-analyze verify packaging/seimbang.service
       - run: bash tests/release_smoke.sh
       - run: bash tests/tls_interop.sh
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - run: python tests/managed_apply.py zig-out/bin/seimbang
+      - run: python tests/kube_controller_integration.py zig-out/bin/seimbang zig-out/bin/seimbang-controller
       - run: python -m pip install -r tests/interop-requirements.txt
       - run: python tests/http2_interop.py zig-out/bin/seimbang
       - run: python tests/grpc_interop.py zig-out/bin/seimbang
+      - run: python tests/bench_grpc_load.py
       - run: zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
       - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
   soak:
@@ -48,3 +61,85 @@ jobs:
           version: 0.17.1
       - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
       - run: zig build -Dlinux-reactor=io_uring -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build test
+      - run: zig build test-proxy
+      - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
+      - run: bash tests/release_smoke.sh
+      - run: bash tests/tls_interop.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r tests/interop-requirements.txt
+      - run: python tests/managed_apply.py zig-out/bin/seimbang
+      - run: python tests/kube_controller_integration.py zig-out/bin/seimbang zig-out/bin/seimbang-controller
+      - run: python tests/http2_interop.py zig-out/bin/seimbang
+      - run: python tests/grpc_interop.py zig-out/bin/seimbang
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+      - run: bash tests/chart_smoke.sh
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/Containerfile
+          platforms: linux/amd64,linux/arm64
+          outputs: type=oci,dest=/tmp/seimbang.oci.tar
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/Containerfile.controller
+          platforms: linux/amd64,linux/arm64
+          outputs: type=oci,dest=/tmp/seimbang-controller.oci.tar
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/Containerfile
+          platforms: linux/amd64
+          load: true
+          tags: seimbang:ci
+      - run: bash tests/container_smoke.sh seimbang:ci
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/Containerfile.controller
+          platforms: linux/amd64
+          load: true
+          tags: seimbang-controller:ci
+      - run: bash tests/container_controller_smoke.sh seimbang-controller:ci
+  container-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+      - run: bash tests/chart_smoke.sh
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/Containerfile
+          platforms: linux/arm64
+          load: true
+          tags: seimbang:ci-arm64
+      - run: bash tests/container_smoke.sh seimbang:ci-arm64
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/Containerfile.controller
+          platforms: linux/arm64
+          load: true
+          tags: seimbang-controller:ci-arm64
+      - run: bash tests/container_controller_smoke.sh seimbang-controller:ci-arm64

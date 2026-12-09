@@ -245,7 +245,7 @@ pub const Stream = struct {
         return bytes[0..len];
     }
 
-    /// Called after forwarding the data. Credit for other streams can advance independently.
+    /// Called after forwarding data so each stream replenishes only its own window.
     pub fn consumed(self: *Stream, len: usize) !void {
         const link = self.link;
         const io = link.conn.io;

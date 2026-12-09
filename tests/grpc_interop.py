@@ -33,6 +33,7 @@ class Origin:
         self.server = grpc.server(self.pool)
         self.server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler(SERVICE, {
             "Unary": grpc.unary_unary_rpc_method_handler(self.unary),
+            "Header": grpc.unary_unary_rpc_method_handler(self.unary),
             "Alternate": grpc.unary_unary_rpc_method_handler(self.unary),
             "List": grpc.unary_stream_rpc_method_handler(self.list),
             "Upload": grpc.stream_unary_rpc_method_handler(self.upload),
@@ -111,6 +112,13 @@ def verify(channel, origin):
     assert dict(call.initial_metadata())["origin"] == origin.name.decode()
     assert dict(call.trailing_metadata())["opaque-bin"] == b"\x00\xff"
     assert unary(b"deadline", timeout=3) == origin.name + b":deadline"
+    assert channel.unary_unary(f"/{SERVICE}/Header")(b"matched", timeout=3, metadata=(("x-route", "match"),)) == origin.name + b":matched"
+    try:
+        channel.unary_unary(f"/{SERVICE}/Header")(b"unmatched", timeout=3)
+    except grpc.RpcError as error:
+        assert error.code() == grpc.StatusCode.UNIMPLEMENTED, error
+    else:
+        raise AssertionError("gRPC header match routed request without required metadata")
     assert list(channel.unary_stream(f"/{SERVICE}/List")(b"-", timeout=5)) == [origin.name + b"-" + x for x in (b"a", b"b", b"c")]
     payload = b"a" * 131072
     assert channel.stream_unary(f"/{SERVICE}/Upload")((payload for _ in range(4)), timeout=5) == b"524288"
@@ -170,10 +178,12 @@ def main(binary):
                     {"name": "h2c", "address": f"127.0.0.1:{h2c_port}", "h2c": True},
                 ],
                 "routes": [
-                    {"listener": "tls", "grpc_service": SERVICE, "backends": [{"group": "secure"}]},
+                    *({"listener": "tls", "grpc_service": SERVICE, "grpc_method": method, "backends": [{"group": "secure"}]} for method in ("Unary", "List", "Upload", "Duplex", "Blocking")),
                     {"listener": "tls", "grpc_service": SERVICE, "grpc_method": "Alternate", "backends": [{"group": "clear"}]},
+                    {"listener": "tls", "grpc_service": SERVICE, "grpc_method": "Header", "header_matches": [{"name": "x-route", "value": "match"}], "backends": [{"group": "secure"}]},
                     {"listener": "tls", "grpc_service": SERVICE, "grpc_method": "Unavailable", "backends": [{"group": "closed"}]},
-                    {"listener": "h2c", "grpc_service": SERVICE, "backends": [{"group": "clear"}]},
+                    *({"listener": "h2c", "grpc_service": SERVICE, "grpc_method": method, "backends": [{"group": "clear"}]} for method in ("Unary", "List", "Upload", "Duplex", "Blocking")),
+                    {"listener": "h2c", "grpc_service": SERVICE, "grpc_method": "Header", "header_matches": [{"name": "x-route", "value": "match"}], "backends": [{"group": "clear"}]},
                 ],
                 "backend_groups": [
                     {"name": "secure", "protocol": "h2_tls", "endpoints": [f"127.0.0.1:{secure.port}"], "health": {"interval_ms": 200, "grpc_service": SERVICE},
@@ -207,4 +217,9 @@ def main(binary):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    args = sys.argv[1:]
+    if args[:1] == ["--proxy"]:
+        args = args[1:]
+    if len(args) != 1:
+        raise SystemExit("usage: grpc_interop.py [--proxy] PROXY_BINARY")
+    main(Path(args[0]).resolve())

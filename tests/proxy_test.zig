@@ -141,7 +141,7 @@ const Harness = struct {
     }
 };
 
-const Mode = enum { fixed, chunked_echo, sse, websocket, hang, close };
+const Mode = enum { fixed, chunked_echo, sse, websocket, websocket_mismatch, hang, close, header_echo };
 
 const Origin = struct {
     server: net.Server,
@@ -217,6 +217,16 @@ const Origin = struct {
                     const h = std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ self.label.len, self.label }) catch return;
                     conn.writeAll(&.{h}, timeout) catch return;
                 },
+                .header_echo => {
+                    const set = requestHeader(req.headers, "x-set") orelse "";
+                    const add = requestHeader(req.headers, "x-add") orelse "";
+                    const removed = requestHeader(req.headers, "x-remove");
+                    var response_body: [512]u8 = undefined;
+                    const text = std.fmt.bufPrint(&response_body, "set={s};add={s};removed={s}", .{ set, add, if (removed == null) "yes" else "no" }) catch return;
+                    var response_head: [768]u8 = undefined;
+                    const head = std.fmt.bufPrint(&response_head, "HTTP/1.1 200 OK\r\nX-Origin: original\r\nContent-Length: {d}\r\n\r\n{s}", .{ text.len, text }) catch return;
+                    conn.writeAll(&.{head}, timeout) catch return;
+                },
                 .chunked_echo => {
                     var head: [128]u8 = undefined;
                     const h = std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{x}\r\n", .{body.len}) catch return;
@@ -228,8 +238,25 @@ const Origin = struct {
                     Io.sleep(io, Io.Duration.fromMilliseconds(900), .awake) catch return;
                     conn.writeAll(&.{"f\r\nevent: second\n\n\r\n0\r\n\r\n"}, timeout) catch return;
                 },
-                .websocket => {
-                    conn.writeAll(&.{"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"}, timeout) catch return;
+                .websocket, .websocket_mismatch => {
+                    var connection_upgrade = false;
+                    for (req.headers) |header| {
+                        if (std.ascii.eqlIgnoreCase(header.name, "connection") and std.ascii.eqlIgnoreCase(std.mem.trim(u8, header.value, " \t"), "upgrade")) {
+                            connection_upgrade = true;
+                        }
+                    }
+                    const protocol = req.upgrade orelse {
+                        conn.writeAll(&.{"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"}, timeout) catch return;
+                        return;
+                    };
+                    if (!connection_upgrade) {
+                        conn.writeAll(&.{"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"}, timeout) catch return;
+                        return;
+                    }
+                    var upgrade_head: [256]u8 = undefined;
+                    const response_protocol = if (self.mode == .websocket_mismatch) "wrong-protocol" else protocol;
+                    const head = std.fmt.bufPrint(&upgrade_head, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade, X-Internal\r\nUpgrade: {s}\r\nX-Internal: secret\r\n\r\n", .{response_protocol}) catch return;
+                    conn.writeAll(&.{head}, timeout) catch return;
                     var raw: [1024]u8 = undefined;
                     while (true) {
                         var iov = [1][]u8{&raw};
@@ -294,6 +321,11 @@ const Origin = struct {
     }
 };
 
+fn requestHeader(headers: []const http1.Header, name: []const u8) ?[]const u8 {
+    for (headers) |header| if (std.ascii.eqlIgnoreCase(header.name, name)) return header.value;
+    return null;
+}
+
 fn configText(
     buf: []u8,
     port: u16,
@@ -302,6 +334,7 @@ fn configText(
     origin_ports: []const u16,
     stream_idle_ms: u32,
     max_upstream: u32,
+    workers: u32,
 ) ![]const u8 {
     var w = Io.Writer.fixed(buf);
     try w.print(
@@ -314,13 +347,13 @@ fn configText(
         try w.print("\"127.0.0.1:{d}\"", .{p});
     }
     try w.print(
-        \\]}}],"limits":{{"stream_idle_timeout_ms":{d},"header_timeout_ms":3000,"connect_timeout_ms":300,"max_upstream_per_group":{d},"max_connections":64}},
+        \\]}}],"workers":{d},"limits":{{"stream_idle_timeout_ms":{d},"header_timeout_ms":3000,"connect_timeout_ms":300,"max_upstream_per_group":{d},"max_connections":64}},
         \\"admin":{{"address":"127.0.0.1:{d}"}},"control":{{"socket":"127.0.0.1:{d}"}}}}
-    , .{ stream_idle_ms, max_upstream, admin_port, control_port });
+    , .{ workers, stream_idle_ms, max_upstream, admin_port, control_port });
     return w.buffered();
 }
 
-test "fixed length round trip" {
+test "http1 fixed length round trip" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const origin = try Origin.start(.fixed);
     defer origin.stop();
@@ -328,13 +361,38 @@ test "fixed length round trip" {
     const control_port = try freePort();
     const admin_port = try freePort();
     var buf: [4096]u8 = undefined;
-    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 800, 8);
+    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 800, 8, 1);
     var harness = try Harness.start(cfg, port, admin_port, control_port);
     defer harness.stop();
     const response = try request(port, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     defer allocator.free(response);
     try std.testing.expect(std.mem.indexOf(u8, response, "200 OK") != null);
     try std.testing.expect(std.mem.endsWith(u8, response, "origin-a"));
+}
+
+test "http1 Gateway API request and response header modifiers" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const origin = try Origin.start(.header_echo);
+    defer origin.stop();
+    const port = try freePort();
+    const control_port = try freePort();
+    const admin_port = try freePort();
+    var buf: [4096]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&buf,
+        \\{{"listeners":[{{"name":"web","address":"127.0.0.1:{d}"}}],
+        \\"routes":[{{"listener":"web","host":"localhost","path_prefix":"/",
+        \\"request_header_modifier":{{"set":[{{"name":"X-Set","value":"fixed"}}],"add":[{{"name":"X-Add","value":"extra"}}],"remove":["X-Remove"]}},
+        \\"response_header_modifier":{{"set":[{{"name":"X-Origin","value":"gateway"}}]}},
+        \\"backends":[{{"group":"origin"}}]}}],
+        \\"backend_groups":[{{"name":"origin","endpoints":["127.0.0.1:{d}"]}}],
+        \\"control":{{"socket":"127.0.0.1:{d}"}}}}
+    , .{ port, origin.port, control_port });
+    var harness = try Harness.start(cfg, port, admin_port, control_port);
+    defer harness.stop();
+    const response = try request(port, "GET / HTTP/1.1\r\nHost: localhost\r\nX-Set: old\r\nX-Add: original\r\nX-Remove: drop\r\nConnection: close\r\n\r\n");
+    defer allocator.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "X-Origin: gateway\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "set=fixed;add=original,extra;removed=yes") != null);
 }
 
 test "unknown backend group fails check" {
@@ -377,7 +435,7 @@ test "non-numeric endpoint port fails check" {
     try std.testing.expect(std.mem.indexOf(u8, result.stderr, "port must be numeric") != null);
 }
 
-test "chunked echo" {
+test "http1 chunked echo" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const origin = try Origin.start(.chunked_echo);
     defer origin.stop();
@@ -385,7 +443,7 @@ test "chunked echo" {
     const control_port = try freePort();
     const admin_port = try freePort();
     var buf: [4096]u8 = undefined;
-    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 800, 8);
+    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 800, 8, 1);
     var harness = try Harness.start(cfg, port, admin_port, control_port);
     defer harness.stop();
 
@@ -398,7 +456,7 @@ test "chunked echo" {
     try std.testing.expect(std.mem.indexOf(u8, response, body) != null);
 }
 
-test "sse forwards before completion" {
+test "http1 sse forwards before completion" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const origin = try Origin.start(.sse);
     defer origin.stop();
@@ -406,7 +464,7 @@ test "sse forwards before completion" {
     const control_port = try freePort();
     const admin_port = try freePort();
     var buf: [4096]u8 = undefined;
-    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 2000, 8);
+    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 2000, 8, 1);
     var harness = try Harness.start(cfg, port, admin_port, control_port);
     defer harness.stop();
 
@@ -440,15 +498,65 @@ test "sse forwards before completion" {
     try std.testing.expect(first_ms.? < 700);
 }
 
-test "websocket bidirectional echo" {
+test "http1 websocket and custom upgrade bidirectional tunnel" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const origin = try Origin.start(.websocket);
+    defer origin.stop();
+    const protocols = [_][]const u8{ "websocket", "luncur-tunnel/1" };
+    for (protocols) |protocol| {
+        {
+            const port = try freePort();
+            const control_port = try freePort();
+            const admin_port = try freePort();
+            var buf: [4096]u8 = undefined;
+            const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 2000, 8, 1);
+            var harness = try Harness.start(cfg, port, admin_port, control_port);
+            defer harness.stop();
+
+            const stream = try connectTo(try net.IpAddress.parse("127.0.0.1", port));
+            defer stream.close(io);
+            var wbuf: [512]u8 = undefined;
+            var writer = stream.writer(io, &wbuf);
+            try writer.interface.print("GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: {s}\r\n\r\n", .{protocol});
+            try writer.interface.flush();
+
+            var rbuf: [1024]u8 = undefined;
+            var head_bytes = std.ArrayList(u8).empty;
+            defer head_bytes.deinit(allocator);
+            while (std.mem.indexOf(u8, head_bytes.items, "\r\n\r\n") == null) {
+                var iov = [1][]u8{&rbuf};
+                const n = stream.read(io, &iov) catch 0;
+                if (n == 0) break;
+                try head_bytes.appendSlice(allocator, rbuf[0..n]);
+            }
+            try std.testing.expect(std.mem.indexOf(u8, head_bytes.items, "101") != null);
+            try std.testing.expect(std.mem.indexOf(u8, head_bytes.items, protocol) != null);
+            try std.testing.expect(std.mem.indexOf(u8, head_bytes.items, "X-Internal") == null);
+            const greeting = "ping";
+            try writer.interface.writeAll(greeting);
+            try writer.interface.flush();
+            var echo_bytes = std.ArrayList(u8).empty;
+            defer echo_bytes.deinit(allocator);
+            while (std.mem.indexOf(u8, echo_bytes.items, greeting) == null) {
+                var echo_iov = [1][]u8{&rbuf};
+                const n = stream.read(io, &echo_iov) catch 0;
+                if (n == 0) break;
+                try echo_bytes.appendSlice(allocator, rbuf[0..n]);
+            }
+            try std.testing.expect(std.mem.indexOf(u8, echo_bytes.items, greeting) != null);
+        }
+    }
+}
+
+test "http1 rejects mismatched upstream upgrade protocol" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const origin = try Origin.start(.websocket_mismatch);
     defer origin.stop();
     const port = try freePort();
     const control_port = try freePort();
     const admin_port = try freePort();
     var buf: [4096]u8 = undefined;
-    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 2000, 8);
+    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 2000, 8, 1);
     var harness = try Harness.start(cfg, port, admin_port, control_port);
     defer harness.stop();
 
@@ -468,22 +576,10 @@ test "websocket bidirectional echo" {
         if (n == 0) break;
         try head_bytes.appendSlice(allocator, rbuf[0..n]);
     }
-    try std.testing.expect(std.mem.indexOf(u8, head_bytes.items, "101") != null);
-    const greeting = "ping";
-    try writer.interface.writeAll(greeting);
-    try writer.interface.flush();
-    var echo_bytes = std.ArrayList(u8).empty;
-    defer echo_bytes.deinit(allocator);
-    while (std.mem.indexOf(u8, echo_bytes.items, greeting) == null) {
-        var echo_iov = [1][]u8{&rbuf};
-        const n = stream.read(io, &echo_iov) catch 0;
-        if (n == 0) break;
-        try echo_bytes.appendSlice(allocator, rbuf[0..n]);
-    }
-    try std.testing.expect(std.mem.indexOf(u8, echo_bytes.items, greeting) != null);
+    try std.testing.expect(std.mem.indexOf(u8, head_bytes.items, "502 Bad Gateway") != null);
 }
 
-test "pool reuse" {
+test "http1 pool reuse" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const origin = try Origin.start(.fixed);
     defer origin.stop();
@@ -491,7 +587,7 @@ test "pool reuse" {
     const control_port = try freePort();
     const admin_port = try freePort();
     var buf: [4096]u8 = undefined;
-    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 800, 8);
+    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 800, 8, 1);
     var harness = try Harness.start(cfg, port, admin_port, control_port);
     defer harness.stop();
 
@@ -595,12 +691,49 @@ test "upstream timeout returns 504" {
     const control_port = try freePort();
     const admin_port = try freePort();
     var buf: [4096]u8 = undefined;
-    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 300, 8);
+    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 300, 8, 1);
     var harness = try Harness.start(cfg, port, admin_port, control_port);
     defer harness.stop();
     const response = try request(port, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     defer allocator.free(response);
     try std.testing.expect(std.mem.indexOf(u8, response, "504 Gateway Timeout") != null);
+}
+
+test "keep-alive idle timeout is separate from header timeout" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const origin = try Origin.start(.fixed);
+    defer origin.stop();
+    const port = try freePort();
+    const control_port = try freePort();
+    const admin_port = try freePort();
+    var buf: [4096]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&buf,
+        \\{{"schema_version":1,"listeners":[{{"name":"web","address":"127.0.0.1:{d}"}}],
+        \\"routes":[{{"listener":"web","path_prefix":"/","backends":[{{"group":"origin"}}]}}],
+        \\"backend_groups":[{{"name":"origin","endpoints":["127.0.0.1:{d}"]}}],
+        \\"limits":{{"header_timeout_ms":200,"idle_timeout_ms":1500}},
+        \\"admin":{{"address":"127.0.0.1:{d}"}},"control":{{"socket":"127.0.0.1:{d}"}}}}
+    , .{ port, origin.port, admin_port, control_port });
+    var harness = try Harness.start(cfg, port, admin_port, control_port);
+    defer harness.stop();
+
+    const stream = try connectTo(try net.IpAddress.parse("127.0.0.1", port));
+    defer stream.close(io);
+    var wbuf: [1024]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    try writer.interface.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try writer.interface.flush();
+    var rbuf: [4096]u8 = undefined;
+    const first = try readUntil(stream, &rbuf, "\r\n\r\norigin-a");
+    defer allocator.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "200 OK") != null);
+
+    Io.sleep(io, Io.Duration.fromMilliseconds(500), .awake) catch {};
+    try writer.interface.writeAll("GET /again HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    try writer.interface.flush();
+    const second = try readUntil(stream, &rbuf, "\r\n\r\norigin-a");
+    defer allocator.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "200 OK") != null);
 }
 
 test "health transition recovers without restarting" {
@@ -610,7 +743,7 @@ test "health transition recovers without restarting" {
     const control_port = try freePort();
     const admin_port = try freePort();
     var buf: [4096]u8 = undefined;
-    const cfg = try configText(&buf, port, admin_port, control_port, &.{dead_port}, 800, 8);
+    const cfg = try configText(&buf, port, admin_port, control_port, &.{dead_port}, 800, 8, 1);
     var harness = try Harness.start(cfg, port, admin_port, control_port);
     defer harness.stop();
 
@@ -628,15 +761,23 @@ test "health transition recovers without restarting" {
     try std.testing.expect(std.mem.indexOf(u8, recovered, "200 OK") != null);
 }
 
-test "pool saturation isolates routes" {
+test "http1 pool saturation stays bounded across workers" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const origin = try Origin.start(.hang);
-    defer origin.stop();
+    const slow_origin = try Origin.start(.hang);
+    defer slow_origin.stop();
+    const fast_origin = try Origin.start(.fixed);
+    defer fast_origin.stop();
     const port = try freePort();
     const control_port = try freePort();
     const admin_port = try freePort();
     var buf: [4096]u8 = undefined;
-    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 400, 1);
+    const cfg = try std.fmt.bufPrint(&buf,
+        \\{{"schema_version":1,"workers":4,"listeners":[{{"name":"web","address":"127.0.0.1:{d}"}}],
+        \\"routes":[{{"listener":"web","path_prefix":"/slow","backends":[{{"group":"slow"}}]}},{{"listener":"web","path_prefix":"/fast","backends":[{{"group":"fast"}}]}}],
+        \\"backend_groups":[{{"name":"slow","endpoints":["127.0.0.1:{d}"]}},{{"name":"fast","endpoints":["127.0.0.1:{d}"]}}],
+        \\"limits":{{"stream_idle_timeout_ms":400,"header_timeout_ms":3000,"connect_timeout_ms":300,"max_upstream_per_group":1,"max_connections":64}},
+        \\"admin":{{"address":"127.0.0.1:{d}"}},"control":{{"socket":"127.0.0.1:{d}"}}}}
+    , .{ port, slow_origin.port, fast_origin.port, admin_port, control_port });
     var harness = try Harness.start(cfg, port, admin_port, control_port);
     defer harness.stop();
 
@@ -650,9 +791,59 @@ test "pool saturation isolates routes" {
     defer slow.await(io);
     Io.sleep(io, Io.Duration.fromMilliseconds(100), .awake) catch {};
 
-    const saturated = try request(port, "GET /other HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const saturated = try request(port, "GET /slow/other HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     defer allocator.free(saturated);
     try std.testing.expect(std.mem.indexOf(u8, saturated, "503 Service Unavailable") != null);
+
+    const isolated = try request(port, "GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer allocator.free(isolated);
+    try std.testing.expect(std.mem.indexOf(u8, isolated, "200 OK") != null);
+    try std.testing.expect(std.mem.endsWith(u8, isolated, "origin-a"));
+}
+
+test "connection ceiling refuses overflow and recovers capacity" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const slow_origin = try Origin.start(.hang);
+    defer slow_origin.stop();
+    const fast_origin = try Origin.start(.fixed);
+    defer fast_origin.stop();
+    const port = try freePort();
+    const control_port = try freePort();
+    const admin_port = try freePort();
+    var buf: [4096]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&buf,
+        \\{{"schema_version":1,"workers":4,"listeners":[{{"name":"web","address":"127.0.0.1:{d}"}}],
+        \\"routes":[{{"listener":"web","path_prefix":"/slow","backends":[{{"group":"slow"}}]}},{{"listener":"web","path_prefix":"/fast","backends":[{{"group":"fast"}}]}}],
+        \\"backend_groups":[{{"name":"slow","endpoints":["127.0.0.1:{d}"]}},{{"name":"fast","endpoints":["127.0.0.1:{d}"]}}],
+        \\"limits":{{"stream_idle_timeout_ms":400,"header_timeout_ms":2000,"connect_timeout_ms":300,"max_connections":1}},
+        \\"admin":{{"address":"127.0.0.1:{d}"}},"control":{{"socket":"127.0.0.1:{d}"}}}}
+    , .{ port, slow_origin.port, fast_origin.port, admin_port, control_port });
+    var harness = try Harness.start(cfg, port, admin_port, control_port);
+    defer harness.stop();
+
+    const slow = try connectTo(try net.IpAddress.parse("127.0.0.1", port));
+    defer slow.close(io);
+    var wbuf: [256]u8 = undefined;
+    var writer = slow.writer(io, &wbuf);
+    try writer.interface.writeAll("GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    try writer.interface.flush();
+    Io.sleep(io, Io.Duration.fromMilliseconds(100), .awake) catch {};
+
+    const overflow = try request(port, "GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer allocator.free(overflow);
+    try std.testing.expect(std.mem.indexOf(u8, overflow, "503 Service Unavailable") != null);
+    try std.testing.expect(std.mem.indexOf(u8, overflow, "connection limit reached") != null);
+
+    Io.sleep(io, Io.Duration.fromMilliseconds(700), .awake) catch {};
+    const recovered = try request(port, "GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer allocator.free(recovered);
+    try std.testing.expect(std.mem.indexOf(u8, recovered, "200 OK") != null);
+    try std.testing.expect(std.mem.endsWith(u8, recovered, "origin-a"));
+
+    const status = try request(admin_port, "GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer allocator.free(status);
+    try std.testing.expect(std.mem.indexOf(u8, status, "\"active\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, status, "\"refused\":1") != null);
 }
 
 test "reload advances generation and keeps the client connection" {
@@ -665,7 +856,7 @@ test "reload advances generation and keeps the client connection" {
     const control_port = try freePort();
     const admin_port = try freePort();
     var buf: [4096]u8 = undefined;
-    const cfg = try configText(&buf, port, admin_port, control_port, &.{first.port}, 3000, 8);
+    const cfg = try configText(&buf, port, admin_port, control_port, &.{first.port}, 3000, 8, 1);
     var harness = try Harness.start(cfg, port, admin_port, control_port);
     defer harness.stop();
 
@@ -681,7 +872,7 @@ test "reload advances generation and keeps the client connection" {
     try std.testing.expect(std.mem.indexOf(u8, first_response, "origin-a") != null);
 
     var cfg2: [4096]u8 = undefined;
-    const next_cfg = try configText(&cfg2, port, admin_port, control_port, &.{second.port}, 3000, 8);
+    const next_cfg = try configText(&cfg2, port, admin_port, control_port, &.{second.port}, 3000, 8, 1);
     try writeFile(harness.path, next_cfg);
     const reload = try Control.command(control_port, "reload");
     defer allocator.free(reload);
@@ -703,7 +894,7 @@ test "public listener excludes admin endpoints and metrics stay bounded" {
     const control_port = try freePort();
     const admin_port = try freePort();
     var buf: [4096]u8 = undefined;
-    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 800, 8);
+    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 800, 8, 1);
     var harness = try Harness.start(cfg, port, admin_port, control_port);
     defer harness.stop();
 
@@ -717,6 +908,26 @@ test "public listener excludes admin endpoints and metrics stay bounded" {
     const live = try request(admin_port, "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     defer allocator.free(live);
     try std.testing.expect(std.mem.indexOf(u8, live, "200 OK") != null);
+
+    const dashboard = try request(admin_port, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer allocator.free(dashboard);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard, "text/html; charset=utf-8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard, "name=\"viewport\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard, "href=\"/dashboard.css\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard, "id=\"health-detail\"") != null);
+
+    const dashboard_script = try request(admin_port, "GET /dashboard.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer allocator.free(dashboard_script);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard_script, "text/javascript") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard_script, "status.ready ? \"Ready\" : \"Not ready\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard_script, "endpoint.eligible ? \"Eligible\" : \"Unhealthy\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard_script, "$(\"rejection\").textContent = \"\";") != null);
+
+    const dashboard_css = try request(admin_port, "GET /dashboard.css HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer allocator.free(dashboard_css);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard_css, "text/css") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard_css, "prefers-reduced-motion") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard_css, ":focus-visible") != null);
 
     var i: u32 = 0;
     while (i < 20) : (i += 1) {
@@ -736,4 +947,18 @@ test "public listener excludes admin endpoints and metrics stay bounded" {
     defer allocator.free(status);
     try std.testing.expect(std.mem.indexOf(u8, status, "\"generation\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, status, "\"endpoints\"") != null);
+
+    const secret = "never-show-this-config-body-7f09b3";
+    const invalid_config = try std.fmt.allocPrint(allocator, "{{\"schema_version\":1,\"secret\":\"{s}\"}}", .{secret});
+    defer allocator.free(invalid_config);
+    try writeFile(harness.path, invalid_config);
+    const reload = try Control.command(control_port, "reload");
+    defer allocator.free(reload);
+    try std.testing.expect(std.mem.indexOf(u8, reload, "\"ok\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reload, secret) == null);
+
+    const rejected = try request(admin_port, "GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer allocator.free(rejected);
+    try std.testing.expect(std.mem.indexOf(u8, rejected, "\"rejected\":{\"generation\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rejected, secret) == null);
 }

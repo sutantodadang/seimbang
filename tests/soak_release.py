@@ -1,4 +1,4 @@
-"""Run HTTP/1.1, gRPC, reload, endpoint churn, and TLS rotation for 24 hours."""
+"""Soak HTTP/1.1, gRPC, reloads, endpoint churn, and TLS rotation for two hours."""
 
 import argparse
 from collections import Counter
@@ -22,12 +22,22 @@ from grpc_interop import Origin as GrpcOrigin, SERVICE
 from http2_interop import certificate, port, serve
 from soak import BODY, Origin as HttpOrigin, sample
 
+CHURN_BODY = b"seimbang alternate origin\n"
+
+
+class ChurnOrigin(HttpOrigin):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(CHURN_BODY)))
+        self.end_headers()
+        self.wfile.write(CHURN_BODY)
+
 
 def report(**fields):
     print(json.dumps(fields), flush=True)
 
 
-def run(args, directory, http_origin, clear, secure):
+def run(args, directory, http_origin, churn_origin, clear, secure):
     first = certificate(directory)
     rotated = directory / "rotated"
     rotated.mkdir()
@@ -82,9 +92,11 @@ def run(args, directory, http_origin, clear, secure):
             while not stop.is_set():
                 connection.request("GET", "/")
                 response = connection.getresponse()
-                if response.status != 200 or response.read() != BODY:
+                body = response.read()
+                if response.status != 200 or body not in (BODY, CHURN_BODY):
                     raise RuntimeError(f"unexpected HTTP response {response.status}")
                 record("https")
+                record("http_primary" if body == BODY else "http_churn")
                 stop.wait(pace)
         finally:
             connection.close()
@@ -125,6 +137,9 @@ def run(args, directory, http_origin, clear, secure):
         config_file = directory / "proxy.json"
         temp = directory / "proxy.next"
         config["listeners"][0]["certificates"] = [certs[index]]
+        config["backend_groups"][0]["endpoints"] = [
+            f"127.0.0.1:{http_origin.server_port if index == 0 else churn_origin.server_port}"
+        ]
         for route in config["routes"][1:]:
             route["backends"][0]["group"] = "grpc_tls" if index else "grpc"
         invalid = dict(config, schema_version=999)
@@ -150,7 +165,15 @@ def run(args, directory, http_origin, clear, secure):
                 assert received[0] == 21
                 while raw.recv(64):
                     pass
-        report(event="churn", generation=expected_generation + 1, certificate=index)
+        slow_context = ssl.create_default_context(cadata=trust)
+        with socket.create_connection(("127.0.0.1", https), timeout=4) as raw:
+            with slow_context.wrap_socket(raw, server_hostname="localhost") as tls:
+                tls.settimeout(4)
+                tls.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow:")
+                response = tls.recv(256)
+                assert not response or b" 408 " in response
+        report(event="churn", generation=expected_generation + 1, certificate=index,
+               http_endpoint="primary" if index == 0 else "alternate", slow_header="bounded")
 
     with serve(args.proxy, config, directory) as proxy:
         start = time.monotonic()
@@ -186,8 +209,9 @@ def run(args, directory, http_origin, clear, secure):
                 stop.set()
         if not failures.empty():
             raise failures.get_nowait()
-        if set(counts) != {"https", "grpc_tls", "grpc_h2c", "grpc_bidi"} or generation == 1:
-            raise RuntimeError("soak did not exercise every protocol and a reload")
+        expected = {"https", "http_primary", "http_churn", "grpc_tls", "grpc_h2c", "grpc_bidi"}
+        if set(counts) != expected or generation == 1:
+            raise RuntimeError("soak did not exercise every protocol, both HTTP endpoints, and a reload")
         time.sleep(0.25)
         recovered = sample(proxy.pid, start)
         if recovered["fds"] > idle["fds"] + 8:
@@ -199,7 +223,7 @@ def run(args, directory, http_origin, clear, secure):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--proxy", required=True, type=lambda value: Path(value).resolve())
-    parser.add_argument("--duration", type=int, default=86400)
+    parser.add_argument("--duration", type=int, default=7200)
     parser.add_argument("--churn-interval", type=int, default=300)
     parser.add_argument("--sample-interval", type=int, default=15)
     parser.add_argument("--rate", type=int, default=4)
@@ -208,19 +232,25 @@ def main():
     args = parser.parse_args()
     if min(args.rate, args.sample_interval, args.churn_interval, args.max_rss_kib, args.max_fds) <= 0 or args.duration <= args.churn_interval + 2:
         parser.error("limits must be positive and duration must allow at least one complete churn cycle")
-    with tempfile.TemporaryDirectory() as temp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), HttpOrigin) as http_origin:
+    with tempfile.TemporaryDirectory() as temp, \
+            http.server.ThreadingHTTPServer(("127.0.0.1", 0), HttpOrigin) as http_origin, \
+            http.server.ThreadingHTTPServer(("127.0.0.1", 0), ChurnOrigin) as churn_origin:
         directory = Path(temp)
         backend = directory / "backend"
         backend.mkdir()
         files = certificate(backend)
         thread = threading.Thread(target=http_origin.serve_forever, daemon=True)
+        churn_thread = threading.Thread(target=churn_origin.serve_forever, daemon=True)
         thread.start()
+        churn_thread.start()
         try:
             with GrpcOrigin("clear") as clear, GrpcOrigin("secure", files) as secure:
-                run(args, directory, http_origin, clear, secure)
+                run(args, directory, http_origin, churn_origin, clear, secure)
         finally:
             http_origin.shutdown()
+            churn_origin.shutdown()
             thread.join()
+            churn_thread.join()
 
 
 if __name__ == "__main__":

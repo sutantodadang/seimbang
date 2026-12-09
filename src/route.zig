@@ -10,7 +10,10 @@ pub const RequestKey = struct {
     path: []const u8,
     service: ?[]const u8 = null,
     method: ?[]const u8 = null,
+    headers: []const HeaderKey = &.{},
 };
+
+pub const HeaderKey = struct { name: []const u8, value: []const u8 };
 
 pub const RouteId = u32;
 
@@ -49,20 +52,38 @@ pub const RouteTable = struct {
         const b_wild = isWildcard(b.host);
         if (a_wild != b_wild) return a_wild;
         if (a_wild and a.host.len != b.host.len) return a.host.len < b.host.len;
+        if (a.grpc_route != b.grpc_route) return !a.grpc_route;
         if ((a.grpc_service == null) != (b.grpc_service == null)) return a.grpc_service == null;
         if ((a.grpc_method == null) != (b.grpc_method == null)) return a.grpc_method == null;
-        if (a.path_prefix.len != b.path_prefix.len) return a.path_prefix.len < b.path_prefix.len;
+        if ((a.path_exact == null) != (b.path_exact == null)) return a.path_exact == null;
+        const a_path_len = if (a.path_exact) |path| path.len else a.path_prefix.len;
+        const b_path_len = if (b.path_exact) |path| path.len else b.path_prefix.len;
+        if (a_path_len != b_path_len) return a_path_len < b_path_len;
+        if (a.header_matches.len != b.header_matches.len) return a.header_matches.len < b.header_matches.len;
         return false;
     }
 
     pub fn match(self: *const RouteTable, listener_index: usize, key: RequestKey) ?RouteId {
-        for (self.order) |route_id| {
+        routes: for (self.order) |route_id| {
             const route = self.routes[route_id];
             if (route.listener_index != listener_index) continue;
+            if (route.grpc_route and key.service == null) continue;
             if (!hostMatches(route.host, key.host)) continue;
-            if (!pathMatches(route.path_prefix, key.path)) continue;
+            if (route.path_exact) |path| {
+                if (!std.mem.eql(u8, path, key.path)) continue;
+            } else if (!pathMatches(route.path_prefix, key.path)) continue;
             if (route.grpc_service) |service| if (!std.mem.eql(u8, service, key.service orelse continue)) continue;
             if (route.grpc_method) |method| if (!std.mem.eql(u8, method, key.method orelse continue)) continue;
+            for (route.header_matches) |expected| {
+                var found = false;
+                for (key.headers) |actual| {
+                    if (std.ascii.eqlIgnoreCase(actual.name, expected.name) and std.mem.eql(u8, actual.value, expected.value)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) continue :routes;
+            }
             return route_id;
         }
         return null;
@@ -96,7 +117,7 @@ pub fn pathMatches(prefix: []const u8, path: []const u8) bool {
     if (prefix.len == 1 and prefix[0] == '/') return path.len > 0 and path[0] == '/';
     if (!std.mem.startsWith(u8, path, prefix)) return false;
     if (path.len == prefix.len) return true;
-    return path[prefix.len] == '/';
+    return prefix[prefix.len - 1] == '/' or path[prefix.len] == '/';
 }
 
 /// Malformed percent escapes are rejected before routing; encoded separators
@@ -263,13 +284,12 @@ test "empty canary returns unavailable for its weighted share" {
         \\   {"group":"stable","weight":90},{"group":"canary","weight":10}]}],
         \\ "backend_groups":[
         \\   {"name":"stable","endpoints":["127.0.0.1:1"]},
-        \\   {"name":"canary","endpoints":["127.0.0.1:2"]}]}
+        \\   {"name":"canary","endpoints":[]}]}
     ;
     var cfg = try config.parse(std.testing.allocator, cfg_text);
     defer cfg.deinit();
     var reg = try health.Registry.init(std.testing.allocator, cfg.groups);
     defer reg.deinit(std.testing.allocator);
-    reg.setConfigured(1, 0, false);
     var state = try SelectionState.init(std.testing.allocator, cfg.groups.len);
     defer state.deinit(std.testing.allocator);
 
