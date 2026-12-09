@@ -941,6 +941,8 @@ test "public listener excludes admin endpoints and metrics stay bounded" {
     const metrics = try request(admin_port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     defer allocator.free(metrics);
     try std.testing.expect(std.mem.indexOf(u8, metrics, "seimbang_requests_total") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metrics, "# HELP seimbang_connections_refused_total") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metrics, "# TYPE seimbang_connections_refused_total counter") != null);
     try std.testing.expect(std.mem.indexOf(u8, metrics, "/distinct/0") == null);
 
     const status = try request(admin_port, "GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");

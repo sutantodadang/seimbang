@@ -101,6 +101,8 @@ pub fn writeMetrics(w: *Io.Writer, state: *State) !void {
         \\# TYPE seimbang_responses_total counter
         \\# HELP seimbang_connections_total Accepted client connections.
         \\# TYPE seimbang_connections_total counter
+        \\# HELP seimbang_connections_refused_total Connections refused by admission limits.
+        \\# TYPE seimbang_connections_refused_total counter
         \\# HELP seimbang_active_connections Client connections currently open.
         \\# TYPE seimbang_active_connections gauge
         \\# HELP seimbang_upstream_failures_total Upstream connect or response failures.
