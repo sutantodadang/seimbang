@@ -1,0 +1,11 @@
+http:
+  routers:
+    bench:
+      entryPoints: [web]
+      rule: Host(`localhost`)
+      service: origin
+  services:
+    origin:
+      loadBalancer:
+        servers:
+          - url: http://bench-origin:80

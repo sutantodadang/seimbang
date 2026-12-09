@@ -36,6 +36,9 @@ memory limits (`TARGET_VERSION`, `BENCH_CPU_LIMIT`, `BENCH_MEMORY_LIMIT`,
 `BENCH_CLIENT_CPU_LIMIT`, `BENCH_CLIENT_MEMORY_LIMIT`). Set
 `BENCH_CERT_PROFILE` to record TLS certificate key type and size.
 
+Set `BENCH_CONNECT_TO=service:port` when connection target differs from URI
+authority; this preserves identical Host/authority values across targets.
+
 Set `GRPC_TLS=true` for TLS using system roots or `GRPC_CA_FILE=/path/to/ca.pem`
 for a private CA. Install pinned Python requirements from
 `tests/interop-requirements.txt`. `grpc_load.py` reports completed operations,
@@ -46,3 +49,11 @@ Keep load generator and origin resources separate from proxy resources for
 release comparisons. Record CPU affinity, memory limit, kernel, proxy versions,
 and offered load with every repeated run. This helper runs one scenario; it does
 not start or configure HAProxy, Traefik, Kubernetes, or the origin for you.
+
+The weekly `benchmark` workflow runs three warmed, 30-second HTTP/1.1 repetitions
+against Seimbang, HAProxy 3.5.0, and Traefik 3.8.1 with one shared Nginx origin.
+Each proxy gets 2 CPUs and 512 MiB; origin gets 0.25 CPU and 128 MiB; the
+containerized load generator gets 1 CPU and 512 MiB. Raw generator output and
+metadata are uploaded as a 30-day artifact. Run locally with
+`bash scripts/bench/run-matrix.sh`; Docker Compose builds the target and client
+images. Override `BENCH_DURATION` and `BENCH_REPETITIONS` for shorter validation.

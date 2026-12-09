@@ -33,6 +33,18 @@ Three 30-second repetitions per workload after a five-second warmup. Targets sha
 
 Bidirectional gRPC latency is response interval, not RPC round-trip latency. All 45 measured runs passed without protocol errors. Coarse `docker stats` sampling every three seconds observed peak container memory / CPU of Seimbang 29.9 MiB / 22.6%, HAProxy 32.6 MiB / 8.8%, and Traefik 50.8 MiB / 10.2%. These figures include container and sampling noise, not isolated process RSS.
 
+### Repeatable HTTP/1.1 matrix
+
+The local/weekly matrix uses one shared Nginx 1.27.5 origin and containerized h2load 1.52.0. All clients send the same `localhost` authority; Docker Compose redirects the connection to each target. Host: WSL2 kernel `6.6.87.2-microsoft-standard-WSL2`, AMD Ryzen 5 7500F. Each proxy had 2 CPUs / 512 MiB; origin had 0.25 CPU / 128 MiB; generator had 1 CPU / 512 MiB. HTTP/1.1 keep-alive used 10 clients at 100 requests/s for three 30-second repetitions per target. Every run completed 3,000/3,000 requests with zero errors.
+
+| Target | Median p50 across runs | Median p99 across runs | p99 range | Completed requests |
+| --- | ---: | ---: | ---: | ---: |
+| Seimbang ReleaseSafe | 1.860 ms | 4.955 ms | 4.777–6.131 ms | 9,000 |
+| HAProxy 3.5.0 | 1.520 ms | 6.125 ms | 4.349–6.516 ms | 9,000 |
+| Traefik 3.8.1 | 1.753 ms | 6.542 ms | 6.246–6.963 ms | 9,000 |
+
+This one-host HTTP/1.1 run does not establish a general performance winner. It excludes TLS, HTTP/2, gRPC, and per-run CPU/RSS sampling; see the matched protocol runs and memory sweep above for those dimensions. Raw request logs, summaries, metadata, and generator output: `zig-out/release/bench-matrix-20261209-final/`. Reproduce with `bash scripts/bench/run-matrix.sh`; the weekly `benchmark` workflow uploads the same matrix as a 30-day artifact.
+
 RSA TLS handshakes were Seimbang's outlier. One matched ECDSA P-256 TLS 1.3 run per target reduced Seimbang p99 to 20.773 ms; HAProxy measured 10.978 ms and Traefik 13.142 ms. ECDSA check outputs are in `zig-out/release/bench-ecdsa/`; RSA repeated outputs and raw timings are in `zig-out/release/bench-runs-20261209/`.
 
 | TLS key profile | Seimbang p50 / p99 ms | HAProxy p50 / p99 ms | Traefik p50 / p99 ms | Rate / errors |

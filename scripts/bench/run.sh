@@ -22,6 +22,8 @@ duration="${BENCH_DURATION:-30}"
 rate="${BENCH_RATE:-100}"
 clients="${BENCH_CLIENTS:-10}"
 tls_handshakes="${BENCH_TLS_HANDSHAKES:-25}"
+host_header="${BENCH_HOST_HEADER:-localhost}"
+connect_target="${BENCH_CONNECT_TO:-}"
 [[ "$duration" =~ ^[1-9][0-9]*$ && "$rate" =~ ^[1-9][0-9]*$ && "$clients" =~ ^[1-9][0-9]*$ && "$tls_handshakes" =~ ^[1-9][0-9]*$ ]] || {
   echo "duration and rates must be positive integers" >&2
   exit 2
@@ -32,7 +34,7 @@ url="${!target_key:-}"
 (( rate % clients == 0 )) || { echo "BENCH_RATE must be divisible by BENCH_CLIENTS" >&2; exit 2; }
 rps_per_client=$((rate / clients))
 mkdir -p "$output"
-zig_version="$(zig version 2>/dev/null || echo unavailable)"
+zig_version="$(zig version 2>/dev/null || echo "${BENCH_ZIG_VERSION:-unavailable}")"
 h2load_version="$(h2load --version 2>/dev/null | head -n1 || echo unavailable)"
 grpcio_version="$(python3 -c 'import grpc; print(grpc.__version__)' 2>/dev/null || echo unavailable)"
 {
@@ -40,6 +42,7 @@ grpcio_version="$(python3 -c 'import grpc; print(grpc.__version__)' 2>/dev/null 
   echo "target_version=${TARGET_VERSION:-unknown}"
   echo "scenario=$scenario"
   echo "url=$url"
+  echo "connect_to=${connect_target:-url-authority}"
   echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "kernel=$(uname -a)"
   echo "zig=$zig_version"
@@ -71,12 +74,21 @@ if len(latencies) != len(rows):
 PY
 }
 
+host_args=()
+if [[ "$host_header" != none ]]; then
+  host_args=(-H "Host: $host_header")
+fi
+connect_args=()
+if [[ -n "$connect_target" ]]; then
+  connect_args=(--connect-to "$connect_target")
+fi
+
 case "$scenario" in
   http1-keepalive)
     command -v h2load >/dev/null || { echo "h2load is required" >&2; exit 1; }
     : > "$output/requests.tsv"
     h2load --h1 -D "${duration}s" -N 10 -c "$clients" -m 1 --rps "$rps_per_client" \
-      --log-file "$output/requests.tsv" -H 'Host: localhost' "$url" | tee "$output/generator.txt"
+      --log-file "$output/requests.tsv" "${connect_args[@]}" "${host_args[@]}" "$url" | tee "$output/generator.txt"
     summarize_h2load | tee "$output/summary.json"
     ;;
   tls-new-connections)
@@ -84,14 +96,14 @@ case "$scenario" in
     connections=$((tls_handshakes * duration))
     : > "$output/requests.tsv"
     h2load --h1 -N 10 -n "$connections" -c "$connections" -r "$tls_handshakes" --rate-period 1s \
-      --log-file "$output/requests.tsv" -H 'Host: localhost' "$url" | tee "$output/generator.txt"
+      --log-file "$output/requests.tsv" "${connect_args[@]}" "${host_args[@]}" "$url" | tee "$output/generator.txt"
     summarize_h2load | tee "$output/summary.json"
     ;;
   http2-shared)
     command -v h2load >/dev/null || { echo "h2load is required" >&2; exit 1; }
     : > "$output/requests.tsv"
     h2load -D "${duration}s" -N 10 -c "$clients" -m 100 --rps "$rps_per_client" \
-      --log-file "$output/requests.tsv" -H 'Host: localhost' "$url" | tee "$output/generator.txt"
+      --log-file "$output/requests.tsv" "${connect_args[@]}" "${host_args[@]}" "$url" | tee "$output/generator.txt"
     summarize_h2load | tee "$output/summary.json"
     ;;
   grpc-unary|grpc-streaming)
