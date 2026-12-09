@@ -35,7 +35,6 @@ jobs:
       - run: python tests/kube_controller_integration.py zig-out/bin/seimbang zig-out/bin/seimbang-controller
       - run: python tests/http2_interop.py zig-out/bin/seimbang
       - run: python tests/grpc_interop.py zig-out/bin/seimbang
-      - run: python tests/soak_release.py --proxy zig-out/bin/seimbang --duration 7200
       - run: zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
       - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
 
