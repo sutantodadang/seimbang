@@ -1,0 +1,28 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "seimbang.fullname" . }}-admin
+  labels:
+    {{- include "seimbang.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "seimbang.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        {{- if .Values.gateway.http.enabled }}
+        - { protocol: TCP, port: 8080 }
+        {{- end }}
+        {{- if .Values.gateway.https.enabled }}
+        - { protocol: TCP, port: 8443 }
+        {{- end }}
+        - { protocol: TCP, port: 9001 }
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "seimbang.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - { protocol: TCP, port: 9000 }

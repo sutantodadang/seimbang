@@ -1,0 +1,12 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "seimbang.fullname" . }}
+  labels:
+    {{- include "seimbang.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "seimbang.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}

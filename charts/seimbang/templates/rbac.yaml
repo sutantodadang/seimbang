@@ -1,0 +1,65 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "seimbang.fullname" . }}
+  labels:
+    {{- include "seimbang.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses, gateways, httproutes, grpcroutes, referencegrants]
+    verbs: [get, list, watch]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses/status, gateways/status, httproutes/status, grpcroutes/status]
+    verbs: [patch, update]
+  - apiGroups: [""]
+    resources: [services, namespaces]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "seimbang.fullname" . }}
+  labels:
+    {{- include "seimbang.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "seimbang.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "seimbang.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- $secretNamespaces := .Values.controller.secretNamespaces | default (list .Release.Namespace) }}
+{{- range $secretNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "seimbang.fullname" $ }}-secrets
+  namespace: {{ . | quote }}
+  labels:
+    {{- include "seimbang.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "seimbang.fullname" $ }}-secrets
+  namespace: {{ . | quote }}
+  labels:
+    {{- include "seimbang.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "seimbang.fullname" $ }}-secrets
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "seimbang.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}

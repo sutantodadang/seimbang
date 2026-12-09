@@ -1,0 +1,53 @@
+nameOverride: ""
+fullnameOverride: ""
+image:
+  repository: ghcr.io/sutantodadang/seimbang
+  tag: "0.1.0"
+  digest: ""
+  pullPolicy: IfNotPresent
+controllerImage:
+  repository: ghcr.io/sutantodadang/seimbang-controller
+  tag: "0.1.0"
+  digest: ""
+  pullPolicy: IfNotPresent
+replicaCount: 1
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+controller:
+  gatewayClassName: seimbang
+  secretNamespaces: []
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: "1", memory: 256Mi }
+proxy:
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: "2", memory: 512Mi }
+service:
+  type: LoadBalancer
+  annotations: {}
+  httpPort: 80
+  httpsPort: 443
+gateway:
+  enabled: true
+  name: public
+  className: ""
+  # Addresses advertised in Gateway status; use Service's externally reachable address.
+  addresses: []
+  http:
+    enabled: true
+    hostname: ""
+    allowedRoutesFrom: All
+  https:
+    enabled: false
+    hostname: ""
+    allowedRoutesFrom: All
+    certificateRef:
+      name: ""
+      namespace: ""
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

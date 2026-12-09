@@ -1,0 +1,54 @@
+{{- if .Values.gateway.enabled }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: {{ .Values.gateway.className | default .Values.controller.gatewayClassName }}
+  labels:
+    {{- include "seimbang.labels" . | nindent 4 }}
+spec:
+  controllerName: seimbang.io/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ .Values.gateway.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "seimbang.labels" . | nindent 4 }}
+spec:
+  gatewayClassName: {{ .Values.gateway.className | default .Values.controller.gatewayClassName }}
+  {{- with .Values.gateway.addresses }}
+  addresses:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  listeners:
+    {{- if .Values.gateway.http.enabled }}
+    - name: http
+      protocol: HTTP
+      port: {{ .Values.service.httpPort }}
+      {{- with .Values.gateway.http.hostname }}
+      hostname: {{ . | quote }}
+      {{- end }}
+      allowedRoutes:
+        namespaces: { from: {{ .Values.gateway.http.allowedRoutesFrom }} }
+    {{- end }}
+    {{- if .Values.gateway.https.enabled }}
+    - name: https
+      protocol: HTTPS
+      port: {{ .Values.service.httpsPort }}
+      {{- with .Values.gateway.https.hostname }}
+      hostname: {{ . | quote }}
+      {{- end }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: {{ required "gateway.https.certificateRef.name required when HTTPS enabled" .Values.gateway.https.certificateRef.name }}
+            {{- with .Values.gateway.https.certificateRef.namespace }}
+            namespace: {{ . }}
+            {{- end }}
+      allowedRoutes:
+        namespaces: { from: {{ .Values.gateway.https.allowedRoutesFrom }} }
+    {{- end }}
+{{- end }}
