@@ -207,10 +207,10 @@ CNI. Helm installs CRDs on first install; it does not upgrade or remove them.
 See [the Seimbang chart README](charts/seimbang/README.md) for image builds,
 CRD upgrade steps, TLS setup, and K3s ServiceLB requirements.
 
-Pushing a `v*` tag runs the release checks, including the two-hour soak, then
-publishes multi-architecture proxy and controller images, the Helm chart,
-Linux artifacts, checksums, and immutable image digests. The workflow does not
-run until a release tag is pushed.
+Pushing a `v*` tag runs automated release verification and publishes
+multi-architecture proxy and controller images, the Helm chart, Linux
+artifacts, checksums, and immutable image digests. Run the two-hour soak
+locally as a release gate; it is not part of CI.
 
 ## Limits and known gaps
 
