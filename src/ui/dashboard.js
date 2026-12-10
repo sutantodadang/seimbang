@@ -1,4 +1,5 @@
 const $ = (id) => document.getElementById(id);
+let refreshInFlight = false;
 
 function cell(row, text, className) {
   const td = document.createElement("td");
@@ -8,6 +9,8 @@ function cell(row, text, className) {
 }
 
 async function refresh() {
+  if (refreshInFlight) return;
+  refreshInFlight = true;
   const button = $("refresh-button");
   button.disabled = true;
   try {
@@ -22,6 +25,9 @@ async function refresh() {
       : "Proxy is waiting for a valid configuration to become active.";
     $("generation").textContent = status.generation;
     $("active").textContent = status.connections.active;
+    $("accepted").textContent = status.connections.accepted;
+    $("refused").textContent = status.connections.refused;
+    $("last-updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
     if (status.rejected) {
       $("rejection").textContent = `${status.rejected.error} (generation ${status.rejected.generation ?? "?"})`;
     } else {
@@ -58,7 +64,15 @@ async function refresh() {
     $("rejection-panel").hidden = true;
     $("generation").textContent = "—";
     $("active").textContent = "—";
+    $("accepted").textContent = "—";
+    $("refused").textContent = "—";
+    $("last-updated").textContent = "Status unavailable";
+    $("route-count").textContent = "—";
+    $("endpoint-count").textContent = "—";
+    $("routes").replaceChildren(emptyRow(3, "Route data unavailable."));
+    $("endpoints").replaceChildren(emptyRow(3, "Backend data unavailable."));
   } finally {
+    refreshInFlight = false;
     button.disabled = false;
   }
 }
@@ -75,4 +89,6 @@ function emptyRow(columns, message) {
 
 $("refresh-button").addEventListener("click", refresh);
 refresh();
-setInterval(refresh, 5000);
+setInterval(() => {
+  if (!document.hidden) refresh();
+}, 5000);

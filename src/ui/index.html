@@ -3,44 +3,50 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#14283c">
-  <title>Gateway overview · Seimbang</title>
+  <meta name="theme-color" content="#19313b">
+  <title>Traffic desk · Seimbang</title>
   <link rel="stylesheet" href="/dashboard.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <a class="brand" href="/" aria-label="Seimbang gateway overview">
-        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span class="brand-name">Seimbang</span>
-      </a>
-      <span class="topbar-context"><span class="context-dot" aria-hidden="true"></span><span>Gateway control plane</span></span>
-    </div>
+  <header class="masthead">
+    <a class="brand" href="/" aria-label="Seimbang traffic desk">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="brand-name">Seimbang</span>
+      <span class="brand-divider" aria-hidden="true"></span>
+      <span class="brand-section">Gateway</span>
+    </a>
+    <span class="surface-label"><span class="surface-dot" aria-hidden="true"></span>Local admin view</span>
   </header>
-  <main class="page-shell">
-    <div class="page-heading">
-      <div>
-        <p class="eyebrow">Operations</p>
-        <h1>Gateway overview</h1>
-        <p class="page-description">Current traffic state, configured routes, and backend availability.</p>
-      </div>
-      <button id="refresh-button" class="refresh-button" type="button">
-        <span aria-hidden="true">↻</span> Refresh status
-      </button>
-    </div>
 
-    <section id="health-overview" class="health-overview" data-state="loading" aria-labelledby="ready">
+  <main class="workspace">
+    <header class="page-heading">
+      <div>
+        <p class="breadcrumb">Operations <span aria-hidden="true">/</span> Gateway</p>
+        <h1>Traffic desk</h1>
+        <p class="page-description">Routing state and backend health, in one place.</p>
+      </div>
+      <div class="heading-actions">
+        <p id="last-updated" class="last-updated">Checking status…</p>
+        <button id="refresh-button" class="refresh-button" type="button">
+          <span aria-hidden="true">↻</span> Refresh
+        </button>
+      </div>
+    </header>
+
+    <section id="health-overview" class="health-overview" data-state="loading" aria-label="Gateway status">
       <div class="health-summary">
         <span class="health-symbol" aria-hidden="true"><span></span></span>
         <div>
-          <p class="eyebrow">Proxy status</p>
+          <p class="section-label">Proxy state</p>
           <h2 id="ready" aria-live="polite">Checking gateway</h2>
           <p id="health-detail" class="health-detail">Waiting for the local status API.</p>
         </div>
       </div>
-      <div class="health-metrics" aria-label="Gateway counters">
-        <div class="health-metric"><span>Generation</span><strong id="generation">—</strong></div>
-        <div class="health-metric"><span>Active connections</span><strong id="active">—</strong></div>
+      <div class="health-metrics" aria-label="Traffic connections">
+        <div class="health-metric metric-primary"><span>Open now</span><strong id="active">—</strong></div>
+        <div class="health-metric"><span>Accepted</span><strong id="accepted">—</strong></div>
+        <div class="health-metric"><span>Refused</span><strong id="refused">—</strong></div>
+        <div class="health-metric generation-metric"><span>Generation</span><strong id="generation">—</strong></div>
       </div>
     </section>
 
@@ -50,9 +56,9 @@
     </section>
 
     <div class="data-grid">
-      <section class="data-panel" aria-labelledby="routes-title">
+      <section id="routes-panel" class="data-panel routes-panel" aria-labelledby="routes-title">
         <div class="panel-heading">
-          <div><h2 id="routes-title">Routes</h2><p>Host and path rules currently loaded by the proxy.</p></div>
+          <div><h2 id="routes-title">Routes</h2><p>Incoming hosts and paths handled by this gateway.</p></div>
           <span id="route-count" class="count-badge">—</span>
         </div>
         <div class="table-scroll" tabindex="0" role="region" aria-label="Configured routes">
@@ -63,20 +69,20 @@
         </div>
       </section>
 
-      <section class="data-panel" aria-labelledby="endpoints-title">
+      <section id="endpoints-panel" class="data-panel endpoints-panel" aria-labelledby="endpoints-title">
         <div class="panel-heading">
-          <div><h2 id="endpoints-title">Backend endpoints</h2><p>Health eligibility for new traffic.</p></div>
+          <div><h2 id="endpoints-title">Backends</h2><p>Endpoint health for new traffic.</p></div>
           <span id="endpoint-count" class="count-badge">—</span>
         </div>
         <div class="table-scroll" tabindex="0" role="region" aria-label="Backend endpoint health">
           <table>
             <thead><tr><th scope="col">Group</th><th scope="col">Address</th><th scope="col">State</th></tr></thead>
-            <tbody id="endpoints"><tr><td colspan="3" class="empty-cell">Loading endpoints…</td></tr></tbody>
+            <tbody id="endpoints"><tr><td colspan="3" class="empty-cell">Loading backends…</td></tr></tbody>
           </table>
         </div>
       </section>
     </div>
-    <footer class="page-footer"><span>Read-only operator view</span><span>Refreshes every 5 seconds</span></footer>
+    <footer class="page-footer"><span>Read-only operator view</span><span>Updates every 5 seconds</span></footer>
     <script src="/dashboard.js"></script>
   </main>
 </body>

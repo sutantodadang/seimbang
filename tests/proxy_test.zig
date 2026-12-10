@@ -915,12 +915,17 @@ test "public listener excludes admin endpoints and metrics stay bounded" {
     try std.testing.expect(std.mem.indexOf(u8, dashboard, "name=\"viewport\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, dashboard, "href=\"/dashboard.css\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, dashboard, "id=\"health-detail\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard, "Traffic desk") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard, "id=\"accepted\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard, "id=\"refused\"") != null);
 
     const dashboard_script = try request(admin_port, "GET /dashboard.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     defer allocator.free(dashboard_script);
     try std.testing.expect(std.mem.indexOf(u8, dashboard_script, "text/javascript") != null);
     try std.testing.expect(std.mem.indexOf(u8, dashboard_script, "status.ready ? \"Ready\" : \"Not ready\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, dashboard_script, "endpoint.eligible ? \"Eligible\" : \"Unhealthy\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard_script, "status.connections.accepted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dashboard_script, "status.connections.refused") != null);
     try std.testing.expect(std.mem.indexOf(u8, dashboard_script, "$(\"rejection\").textContent = \"\";") != null);
 
     const dashboard_css = try request(admin_port, "GET /dashboard.css HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
