@@ -90,12 +90,12 @@ The sample above is a point-in-time CRI working set, not a peak. Chart requests 
 
 The first allocator-ownership fix reduced K3s controller use well below its prior 163 MB peak, but `kubectl top` still reported memory rising from 16 to 33 MiB over 66 minutes. Audit found Kubernetes watch chunk and trailer lines also leaked through the long-lived allocator. That fix is deployed as `seimbang-controller:watchmemfix`; a two-hour K3s observation recorded 25 `kubectl top` samples over 120 minutes. Controller usage stayed within 0–2 MiB and proxy usage at 1 MiB; the `2/2` pod had zero restarts at completion. `kubectl top` rounds to whole MiB, so this confirms no visible growth at that resolution, not exact process RSS or a byte-level plateau. Keep the 256 MiB limit. At an earlier sample, Docker reported 909.6 MiB for the K4 control-plane node and 657.6 MiB for its worker. Those numbers include Kubernetes node components and conformance workloads; they are not Seimbang process RSS. The sample does not cover native ARM64 or multi-node Gateway failover.
 
-Seimbang v0.1.0 was published on 2026-12-09 from main commit `cfc89d421e26af9908e905b6111a2f0b38d3b45f`. Release workflow [48329508083](https://github.com/sutantodadang/seimbang/actions/runs/48329508083) completed `verify`, native ARM64 verification, and `publish`. Published immutable references:
+Seimbang v0.1.0 was republished on 2026-12-10 from main commit `bd910e6dd5bf3c6dd85d43e1284a471dee76d373`. Release workflow [48461768482](https://github.com/sutantodadang/seimbang/actions/runs/48461768482) completed `verify`, native ARM64 verification, and `publish`. Published immutable references:
 
 | Artifact | Public digest |
 | --- | --- |
-| Proxy OCI index | `ghcr.io/sutantodadang/seimbang@sha256:a5b372ee32ac3e8ce870873025f01ee8e1bdd822362c585cc6120caa5366969e` |
-| Controller OCI index | `ghcr.io/sutantodadang/seimbang-controller@sha256:dda5ff106e4a6ca5e1bdf4ba39ea8898c1260e24652e688fc0062b69cdfeebca` |
+| Proxy OCI index | `ghcr.io/sutantodadang/seimbang@sha256:8a8204bbe04bd3dfa9ad32eacdc600aea45f80758677721ecb99c59bfc967e3f` |
+| Controller OCI index | `ghcr.io/sutantodadang/seimbang-controller@sha256:61d68bedc10d88d9a8753502ebae6f914fc7652c9c7545eae1ec0194505550ec` |
 | Helm chart | `oci://ghcr.io/sutantodadang/charts/seimbang@sha256:2a16365da0ba48d80f65d1f1129e5c1745bfb724ec5f332cb1bc2e1c3a539711` |
 
 The [GitHub Release](https://github.com/sutantodadang/seimbang/releases/tag/v0.1.0) contains Linux amd64/arm64 proxy and controller binaries, chart archive, checksums, and `image-digests.txt`. Public GHCR manifest pulls returned HTTP 200 with matching proxy and controller digests; Helm pulled the chart by digest. Luncur Seimbang integration merged in PR #122 at `8e40420`; the fresh-install default is proposed separately in draft PR #123 and remains gated on live ACME and DNS-01/wildcard verification.
