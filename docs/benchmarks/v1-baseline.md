@@ -74,7 +74,13 @@ A 100-client HTTP/1.1 probe synchronized first requests and exceeded Seimbang's 
 
 ## Kubernetes Gateway API conformance and footprint
 
-The Linux/amd64 release candidate passed upstream Gateway API Standard v1.6.0 conformance on Kubernetes v1.32.5 in kind, with `kindest/node:v1.32.5`: `GATEWAY-HTTP` 37 passed / 0 failed / 0 skipped and `GATEWAY-GRPC` 15 passed / 0 failed / 0 skipped. Original report: `zig-out/release/seimbang-conformance-v1.6.0-rc-upgrade-20261209.yaml`. Both updated candidates (`rc-memfix` and `rc-watchmemfix`) passed both profiles with the same counts. Final report: `zig-out/release/seimbang-conformance-v1.6.0-rc-watchmemfix-20261209.yaml`. The Windows host runner required port-forwarding loopback addresses 127.0.0.1 through 127.0.0.6 to the Gateway Service.
+The Linux/amd64 release candidate passed upstream Gateway API Standard v1.6.0 conformance on Kubernetes v1.32.5 in kind, with `kindest/node:v1.32.5`: `GATEWAY-HTTP` 37 passed / 0 failed / 0 skipped and `GATEWAY-GRPC` 15 passed / 0 failed / 0 skipped. Both updated candidates (`rc-memfix` and `rc-watchmemfix`) passed both profiles with the same counts. The [final ConformanceReport](https://github.com/sutantodadang/seimbang/releases/download/v0.1.0/seimbang-conformance-v1.6.0-rc-watchmemfix-20261209.yaml) is from pre-publication candidate `0.1.0-rc-watchmemfix`; the v0.1.0 image digests below identify the later published rebuild. The Windows host runner required port-forwarding loopback addresses 127.0.0.1 through 127.0.0.6 to the Gateway Service.
+
+| K4 input | Version or digest |
+| --- | --- |
+| Gateway API Standard CRD bundle | v1.6.0 · SHA-256 `a557172e8348f758479e9ee4000bbbb4b4aa48302a6b73461823ea5349bad56d` |
+| kind node image | `kindest/node:v1.32.5` · `sha256:e3b2327e3a5ab8c76f5ece68936e4cafaa82edf58486b769727ab0b3b97a5b0d` |
+| Luncur installer K3s image | `rancher/k3s:v1.32.5-k3s1` · `sha256:b75eac801bbc91b4584769c840f346683c7740d72f83e630088370f8e1eb2c8a` |
 
 K4 resilience checks ran against that candidate and retained Gateway API profile:
 
