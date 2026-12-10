@@ -17,7 +17,7 @@ mkdir -p bench-out
 bash tests/soak.sh --proxy zig-out/bin/seimbang --duration 60 | tee bench-out/loopback.jsonl
 ```
 
-These are single-run, closed-loop HTTP/1.1 measurements on a shared host. Repeated fixed-offered-load comparison now covers selected HTTP/1.1, TLS, HTTP/2, and gRPC workloads. Native multi-host benchmarking and a full per-concurrency memory sweep remain open; two-hour controlled soak is the local release gate.
+These are single-run, closed-loop HTTP/1.1 measurements on a shared host. Repeated fixed-offered-load comparison now covers selected HTTP/1.1, TLS, HTTP/2, and gRPC workloads. Expanded per-connection memory sweep now covers 1–64 clients; native multi-host benchmarking remains open because this host is a single Docker Desktop/WSL2 machine. Two-hour controlled soak is the local release gate.
 
 ## Matched fixed-rate proxy comparison
 
@@ -69,6 +69,63 @@ Memory sweep used HTTP/1.1 keep-alive at fixed aggregate 100 req/s and 10, 20, 2
 | Traefik | 50 | 32.7 MiB | 1.8% | 17.456 | 0 |
 
 Raw sweep artifacts: `zig-out/release/bench-memory-sweep-20261209/`.
+
+### Expanded per-connection sweep (2026-12-10)
+
+The repeatable `scripts/bench/run-memory-sweep.sh` runner warmed each target
+for five seconds, then ran two 10-second HTTP/1.1 keep-alive repetitions at a
+requested aggregate 320 requests/s for 1, 2, 4, 5, 8, 10, 16, 20, 32, 40, and
+64 clients. Seimbang was built from this checkout as Linux musl ReleaseSafe;
+HAProxy 3.5.0 and Traefik 3.8.1 used the same Nginx origin. Each target had a
+2 CPU / 512 MiB cap; the origin had 0.25 CPU / 128 MiB and the generator 1 CPU
+/ 512 MiB. Docker stats were sampled about once per second. Peak memory below is
+container memory, not process RSS. Completed rate is measured from successful
+requests; a few runs fell short of the requested rate while still reporting no
+failed responses. p50/p99 are medians across the two runs.
+
+| Target | Clients | Peak container MiB | Peak CPU | Completed req/s | p50 ms | p99 ms | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Seimbang | 1 | 1.6 | 14.4% | 317.1 | 0.420 | 7.500 | 0 |
+| Seimbang | 2 | 1.7 | 15.3% | 319.9 | 0.845 | 17.502 | 0 |
+| Seimbang | 4 | 2.3 | 10.7% | 320.0 | 1.619 | 21.276 | 0 |
+| Seimbang | 5 | 2.6 | 9.7% | 320.2 | 1.999 | 30.421 | 0 |
+| Seimbang | 8 | 3.4 | 5.5% | 320.0 | 2.200 | 19.593 | 0 |
+| Seimbang | 10 | 4.3 | 10.1% | 320.1 | 3.174 | 32.950 | 0 |
+| Seimbang | 16 | 6.6 | 14.8% | 320.0 | 5.064 | 28.062 | 0 |
+| Seimbang | 20 | 8.7 | 26.1% | 320.0 | 7.510 | 62.498 | 0 |
+| Seimbang | 32 | 13.9 | 19.6% | 320.0 | 13.185 | 121.910 | 0 |
+| Seimbang | 40 | 21.2 | 17.1% | 320.0 | 15.721 | 201.368 | 0 |
+| Seimbang | 64 | 23.8 | 23.8% | 320.0 | 30.398 | 255.701 | 0 |
+| HAProxy | 1 | 25.4 | 11.7% | 319.9 | 0.404 | 4.179 | 0 |
+| HAProxy | 2 | 26.2 | 9.8% | 320.1 | 0.744 | 11.255 | 0 |
+| HAProxy | 4 | 25.7 | 16.6% | 320.0 | 1.704 | 28.275 | 0 |
+| HAProxy | 5 | 27.0 | 13.3% | 320.2 | 1.948 | 33.755 | 0 |
+| HAProxy | 8 | 25.8 | 11.0% | 320.0 | 2.291 | 26.164 | 0 |
+| HAProxy | 10 | 26.1 | 8.4% | 308.1 | 2.591 | 51.519 | 0 |
+| HAProxy | 16 | 26.3 | 10.1% | 320.8 | 3.877 | 61.697 | 0 |
+| HAProxy | 20 | 26.3 | 13.6% | 321.0 | 5.799 | 140.931 | 0 |
+| HAProxy | 32 | 26.9 | 16.3% | 323.2 | 10.856 | 317.447 | 0 |
+| HAProxy | 40 | 26.2 | 28.4% | 320.0 | 12.407 | 333.630 | 0 |
+| HAProxy | 64 | 26.4 | 13.4% | 323.2 | 19.416 | 373.676 | 0 |
+| Traefik | 1 | 30.7 | 27.4% | 319.9 | 0.589 | 4.607 | 0 |
+| Traefik | 2 | 31.1 | 18.4% | 300.6 | 0.938 | 22.520 | 0 |
+| Traefik | 4 | 32.1 | 14.8% | 320.0 | 1.603 | 24.773 | 0 |
+| Traefik | 5 | 32.4 | 14.8% | 320.0 | 2.194 | 40.935 | 0 |
+| Traefik | 8 | 33.5 | 13.2% | 320.4 | 2.542 | 71.026 | 0 |
+| Traefik | 10 | 34.0 | 17.5% | 320.5 | 3.499 | 99.374 | 0 |
+| Traefik | 16 | 36.6 | 13.6% | 320.0 | 5.643 | 113.929 | 0 |
+| Traefik | 20 | 37.7 | 9.7% | 321.0 | 6.965 | 137.647 | 0 |
+| Traefik | 32 | 42.1 | 7.7% | 320.0 | 7.611 | 68.356 | 0 |
+| Traefik | 40 | 44.4 | 10.1% | 320.0 | 7.612 | 51.521 | 0 |
+| Traefik | 64 | 88.2 | 8.6% | 320.0 | 14.152 | 116.636 | 0 |
+
+Reproduce with `bash scripts/bench/run-memory-sweep.sh`; summarize with
+`python3 scripts/bench/summarize-memory-sweep.py --artifacts <output-dir>`.
+Raw request logs, run metadata, generator output, windows, and sampled stats:
+`zig-out/release/bench-memory-sweep-20261210-full/`; generated table:
+`summary.csv`. This is a single-host Docker Desktop result, not a general
+performance ranking. Other required dimensions remain covered by the repeated
+protocol matrix above.
 
 A 100-client HTTP/1.1 probe synchronized first requests and exceeded Seimbang's default 64-open-upstream-per-group limit. Fixed-rate baseline uses 10 HTTP clients at same aggregate 100 req/s to avoid that artificial burst. Keep limit probe separate from steady-state comparison.
 

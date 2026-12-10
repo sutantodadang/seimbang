@@ -50,6 +50,30 @@ release comparisons. Record CPU affinity, memory limit, kernel, proxy versions,
 and offered load with every repeated run. This helper runs one scenario; it does
 not start or configure HAProxy, Traefik, Kubernetes, or the origin for you.
 
+## Per-connection memory sweep
+
+`run-memory-sweep.sh` starts an isolated Compose project and measures
+HTTP/1.1 keep-alive concurrency from 1 through 64 clients for Seimbang,
+HAProxy, and Traefik. It warms each target, runs two 10-second repetitions at
+320 offered requests/s, and samples target CPU and container memory once per
+second. Each run keeps its generator output, raw request log, metadata, and
+summary JSON. The default client counts divide 320 evenly; custom rate and
+client lists must also divide evenly.
+
+```sh
+bash scripts/bench/run-memory-sweep.sh \
+  --output zig-out/release/bench-memory-sweep-$(date -u +%Y%m%dT%H%M%SZ)
+python3 scripts/bench/summarize-memory-sweep.py \
+  --artifacts zig-out/release/bench-memory-sweep-<timestamp> \
+  --output zig-out/release/bench-memory-sweep-<timestamp>/summary.csv
+```
+
+The summary reports sampled peak container memory and CPU, median completed
+requests/s, p50/p99, and errors across repetitions. At high concurrency the
+client may complete fewer requests than offered; compare completed rate with
+the requested rate and report both. These local Docker Desktop results describe
+one host and do not establish multi-host performance.
+
 The weekly `benchmark` workflow runs three warmed, 30-second HTTP/1.1 repetitions
 against Seimbang, HAProxy 3.5.0, and Traefik 3.8.1 with one shared Nginx origin.
 Each proxy gets 2 CPUs and 512 MiB; origin gets 0.25 CPU and 128 MiB; the
