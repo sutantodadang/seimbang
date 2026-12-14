@@ -129,6 +129,22 @@ protocol matrix above.
 
 A 100-client HTTP/1.1 probe synchronized first requests and exceeded Seimbang's default 64-open-upstream-per-group limit. Fixed-rate baseline uses 10 HTTP clients at same aggregate 100 req/s to avoid that artificial burst. Keep limit probe separate from steady-state comparison.
 
+## Initial v1 regression budgets
+
+These are provisional local regression limits, tied to the measured WSL2/Docker Desktop profile above and the chart's 2 CPU / 512 MiB proxy limit. They are not production SLOs or cross-host performance claims. Compare runs on the same host, tool versions, protocol settings, and offered load; investigate any threshold breach before publishing a performance claim.
+
+| Profile | Acceptance budget | Measured baseline |
+| --- | --- | --- |
+| HTTP/1.1 keep-alive, 10 clients, 100 req/s, 3 x 30s | Zero errors; each run p99 <= 8 ms | 3,000/3,000 requests each run; max p99 6.131 ms |
+| HTTP/2 shared connections, 100 req/s, 3 x 30s | Zero errors; median p99 <= 3 ms | 100 req/s; median p99 1.702 ms |
+| TLS 1.3 new connections, RSA-2048, 25 handshakes/s, 3 x 30s | Zero errors; median p99 <= 250 ms | 25/s; median p99 171.731 ms |
+| gRPC unary over TLS, 100 offered ops/s, 3 x 30s | Zero RPC errors; >= 95 completed ops/s; median p99 <= 4 ms | 98.94 completed ops/s; median p99 2.756 ms |
+| gRPC bidi stream, 100 offered messages/s, 3 x 30s | Zero RPC errors; >= 95 completed messages/s; response-interval p99 <= 350 ms | 98.91 messages/s; response interval p99 320.566 ms (not RPC round-trip latency) |
+| HTTP/1.1 stress, 64 clients, 320 req/s, 2 x 10s | Zero errors; >= 300 completed req/s; p99 <= 300 ms; peak container memory <= 32 MiB | 320 req/s; p99 255.701 ms; peak 23.8 MiB |
+| Two-hour mixed-protocol soak, 4 requests/s per worker | Zero errors; clean shutdown; RSS <= 16 MiB; FDs <= 24; threads <= 4 | Zero errors; clean shutdown; RSS 9,404 KiB; 17 FDs; 2 threads |
+
+These thresholds establish a repeatable first release gate with margin over observed results. Keep measurement settings pinned and review budget after repeated runs on a dedicated Linux host; do not generalize WSL2 measurements to other hardware.
+
 ## Kubernetes Gateway API conformance and footprint
 
 The Linux/amd64 release candidate passed upstream Gateway API Standard v1.6.0 conformance on Kubernetes v1.32.5 in kind, with `kindest/node:v1.32.5`: `GATEWAY-HTTP` 37 passed / 0 failed / 0 skipped and `GATEWAY-GRPC` 15 passed / 0 failed / 0 skipped. Both updated candidates (`rc-memfix` and `rc-watchmemfix`) passed both profiles with the same counts. The [final ConformanceReport](https://github.com/sutantodadang/seimbang/releases/download/v0.1.0/seimbang-conformance-v1.6.0-rc-watchmemfix-20261209.yaml) is from pre-publication candidate `0.1.0-rc-watchmemfix`; the v0.1.0 image digests below identify the later published rebuild. The Windows host runner required port-forwarding loopback addresses 127.0.0.1 through 127.0.0.6 to the Gateway Service.
