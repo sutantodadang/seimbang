@@ -75,7 +75,13 @@ jobs:
       - name: Check chart version matches release tag
         run: |
           chart_version="$(awk '$1 == "version:" { print $2; exit }' charts/seimbang/Chart.yaml)"
+          app_version="$(awk '$1 == "appVersion:" { gsub(/[\"\047]/, "", $2); print $2; exit }' charts/seimbang/Chart.yaml)"
+          proxy_tag="$(awk '$1 == "tag:" { gsub(/[\"\047]/, "", $2); print $2; exit }' charts/seimbang/values.yaml)"
+          controller_tag="$(awk 'seen && $1 == "tag:" { gsub(/[\"\047]/, "", $2); print $2; exit } $1 == "controllerImage:" { seen=1 }' charts/seimbang/values.yaml)"
           test "$chart_version" = "${GITHUB_REF_NAME#v}"
+          test "$app_version" = "${GITHUB_REF_NAME#v}"
+          test "$proxy_tag" = "$GITHUB_REF_NAME"
+          test "$controller_tag" = "$GITHUB_REF_NAME"
       - name: Build Linux artifacts and checksums
         run: |
           mkdir -p dist/amd64 dist/arm64
