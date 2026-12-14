@@ -2,5 +2,5 @@ apiVersion: v2
 name: seimbang
 description: Seimbang Gateway API data plane and controller
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.1.2
+appVersion: "0.1.2"
