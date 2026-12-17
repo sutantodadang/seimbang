@@ -114,6 +114,7 @@ pub const Config = struct {
     probe: ?Probe,
     control: ?Control,
     workers: u32,
+    workers_explicit: bool = false,
 
     pub fn deinit(self: *Config) void {
         self.arena.deinit();
@@ -261,7 +262,7 @@ const View = struct {
     admin: ?AdminView = null,
     probe: ?ProbeView = null,
     control: ?ControlView = null,
-    workers: u32 = 1,
+    workers: ?u32 = null,
 };
 
 pub const ParseError = error{ InvalidConfig, OutOfMemory };
@@ -316,7 +317,8 @@ fn parseInternal(gpa: std.mem.Allocator, bytes: []const u8, allow_empty_routes: 
             return error.InvalidConfig;
         }
     };
-    if (view.workers == 0 or view.workers > 64) {
+    const requested_workers = view.workers orelse 1;
+    if (requested_workers == 0 or requested_workers > 64) {
         diag("workers must be in 1..64", .{});
         return error.InvalidConfig;
     }
@@ -641,7 +643,8 @@ fn parseInternal(gpa: std.mem.Allocator, bytes: []const u8, allow_empty_routes: 
         .admin = admin,
         .probe = probe,
         .control = control,
-        .workers = view.workers,
+        .workers = requested_workers,
+        .workers_explicit = view.workers != null,
     };
 }
 

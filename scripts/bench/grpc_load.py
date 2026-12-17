@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Small grpcio load generator for Seimbang benchmark scenarios."""
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -32,6 +33,7 @@ def main():
     else:
         channel = grpc.insecure_channel(args.target)
     latencies = []
+    round_trips = []
     errors = 0
     completed = 0
     lock = threading.Lock()
@@ -68,16 +70,20 @@ def main():
                     continue
                 with lock:
                     completed += 1
-                    latencies.append((time.perf_counter() - started) * 1000)
+                    elapsed_ms = (time.perf_counter() - started) * 1000
+                    latencies.append(elapsed_ms)
+                    round_trips.append(elapsed_ms)
             return
 
         rpc = channel.stream_stream("/e2e.Echo/Duplex", request_serializer=lambda value: value, response_deserializer=lambda value: value)
+        sent: deque[float] = deque()
 
         def requests():
             while time.monotonic() < stop_at:
                 pace()
                 if time.monotonic() >= stop_at:
                     break
+                sent.append(time.perf_counter())
                 yield b"bench"
                 if not interval:
                     time.sleep(0.1)
@@ -89,6 +95,8 @@ def main():
                 with lock:
                     completed += 1
                     latencies.append((now - last) * 1000)
+                    sent_at = sent.popleft() if sent else now
+                    round_trips.append((now - sent_at) * 1000)
                 last = now
         except grpc.RpcError:
             with lock:
@@ -102,11 +110,12 @@ def main():
     elapsed = time.monotonic() - started
     channel.close()
     samples = sorted(latencies)
+    round_trip_samples = sorted(round_trips)
 
-    def percentile(value):
-        if not samples:
+    def percentile(values, value):
+        if not values:
             return None
-        return round(samples[min(len(samples) - 1, int((len(samples) - 1) * value))], 3)
+        return round(values[min(len(values) - 1, int((len(values) - 1) * value))], 3)
 
     print(json.dumps({
         "mode": args.mode,
@@ -118,8 +127,11 @@ def main():
         "operations_per_s": round(completed / elapsed, 3),
         "errors": errors,
         "latency_ms_mean": round(statistics.fmean(samples), 3) if samples else None,
-        "latency_ms_p50": percentile(0.50),
-        "latency_ms_p99": percentile(0.99),
+        "latency_ms_p50": percentile(samples, 0.50),
+        "latency_ms_p99": percentile(samples, 0.99),
+        "round_trip_ms_mean": round(statistics.fmean(round_trip_samples), 3) if round_trip_samples else None,
+        "round_trip_ms_p50": percentile(round_trip_samples, 0.50),
+        "round_trip_ms_p99": percentile(round_trip_samples, 0.99),
     }, sort_keys=True))
 
 

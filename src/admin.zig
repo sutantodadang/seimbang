@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const config_store = @import("config_store.zig");
 const telemetry = @import("telemetry.zig");
+const upstream = @import("upstream.zig");
 const http1 = @import("http1.zig");
 
 pub const BoundListener = struct {
@@ -17,7 +18,7 @@ pub const State = struct {
     counters: *telemetry.Counters,
     bound: []const BoundListener,
     ready: *std.atomic.Value(bool),
-    pools: ?*anyopaque = null,
+    pools: ?*upstream.Pools = null,
 };
 
 pub fn handleProbeConnection(io: Io, stream: Io.net.Stream, ready: *std.atomic.Value(bool)) Io.Cancelable!void {
@@ -127,6 +128,35 @@ pub fn writeMetrics(w: *Io.Writer, state: *State) !void {
     try w.print("seimbang_config_generation {d}\n", .{status.active_generation});
     try w.print("seimbang_config_rejections_total {d}\n", .{s.config_rejections});
     try w.print("seimbang_ready {d}\n", .{@intFromBool(state.ready.load(.acquire))});
+    if (state.pools) |pools| {
+        const p = pools.stats();
+        try w.print(
+            \\seimbang_upstream_pool_acquisitions_total {d}
+            \\seimbang_upstream_pool_lock_wait_seconds {d:.6}
+            \\seimbang_upstream_pool_scanned_pools_total {d}
+            \\seimbang_upstream_pool_idle_hits_total {d}
+            \\seimbang_upstream_pool_dials_total {d}
+            \\seimbang_upstream_pool_dial_failures_total {d}
+            \\seimbang_upstream_pool_capacity_rejections_total {d}
+            \\seimbang_upstream_pool_expired_idle_total {d}
+            \\seimbang_upstream_pool_endpoints {d}
+            \\seimbang_upstream_pool_idle_connections {d}
+            \\seimbang_upstream_pool_open_connections {d}
+            \\
+        , .{
+            p.acquisitions,
+            @as(f64, @floatFromInt(p.lock_wait_ns)) / @as(f64, std.time.ns_per_s),
+            p.scanned_pools,
+            p.idle_hits,
+            p.dials,
+            p.dial_failures,
+            p.capacity_rejections,
+            p.expired_idle,
+            p.endpoint_pools,
+            p.idle_connections,
+            p.open_connections,
+        });
+    }
 }
 
 pub fn writeStatus(w: *Io.Writer, state: *State) !void {

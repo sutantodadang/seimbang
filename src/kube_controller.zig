@@ -98,11 +98,12 @@ pub fn run(init: std.process.Init, options: Options) !void {
     try client.setTokenFile(options.token_file);
     var last_snapshot: ?[32]u8 = null;
     while (true) {
-        reconcileOnce(gpa, init.io, &client, options, &last_snapshot) catch |err| {
+        const changed = reconcileOnce(gpa, init.io, &client, options, &last_snapshot) catch |err| blk: {
             std.log.warn("Kubernetes reconcile failed: {s}; retaining proxy generation", .{@errorName(err)});
             if (err == error.KubernetesResourceVersionExpired) continue;
+            break :blk false;
         };
-        try Io.sleep(init.io, Io.Duration.fromSeconds(1), .awake);
+        if (!changed) try Io.sleep(init.io, Io.Duration.fromSeconds(1), .awake);
     }
 }
 
@@ -112,7 +113,7 @@ pub fn reconcileOnce(
     client: *kube.Client,
     options: Options,
     last_snapshot: *?[32]u8,
-) !void {
+) !bool {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -184,17 +185,16 @@ pub fn reconcileOnce(
             try updateRouteStatuses(arena, io, client, grpc_routes.items, "GRPCRoute", "grpcroutes", options.gateway_class, gateways.items, services.items, grants.items, namespaces.items);
             try updateGatewayClassStatuses(arena, io, client, classes.items);
             try updateGatewayStatuses(arena, io, client, gateways.items, options.gateway_class, routes.items, grpc_routes.items, services.items, grants.items, namespaces.items, secrets.items, options.gateway_addresses);
-            try watchChanges(gpa, client, &.{
-                .{ .path = "/apis/gateway.networking.k8s.io/v1/gatewayclasses", .resource_version = class_rv },
-                .{ .path = "/apis/gateway.networking.k8s.io/v1/gateways", .resource_version = gateway_rv },
+            return watchChanges(gpa, client, &.{
+                .{ .path = "/apis/discovery.k8s.io/v1/endpointslices", .resource_version = slice_rv },
+                .{ .path = "/api/v1/services", .resource_version = service_rv },
                 .{ .path = "/apis/gateway.networking.k8s.io/v1/httproutes", .resource_version = route_rv },
                 .{ .path = "/apis/gateway.networking.k8s.io/v1/grpcroutes", .resource_version = grpc_route_rv },
-                .{ .path = "/api/v1/services", .resource_version = service_rv },
-                .{ .path = "/apis/discovery.k8s.io/v1/endpointslices", .resource_version = slice_rv },
+                .{ .path = "/apis/gateway.networking.k8s.io/v1/gateways", .resource_version = gateway_rv },
                 .{ .path = "/api/v1/namespaces", .resource_version = namespace_rv },
                 .{ .path = "/apis/gateway.networking.k8s.io/v1beta1/referencegrants", .resource_version = grant_rv },
+                .{ .path = "/apis/gateway.networking.k8s.io/v1/gatewayclasses", .resource_version = class_rv },
             }, secret_watches.items);
-            return;
         }
     }
     var candidate = config.parseManaged(gpa, config_bytes) catch |err| {
@@ -230,15 +230,15 @@ pub fn reconcileOnce(
     try updateRouteStatuses(arena, io, client, grpc_routes.items, "GRPCRoute", "grpcroutes", options.gateway_class, gateways.items, services.items, grants.items, namespaces.items);
     try updateGatewayClassStatuses(arena, io, client, classes.items);
     try updateGatewayStatuses(arena, io, client, gateways.items, options.gateway_class, routes.items, grpc_routes.items, services.items, grants.items, namespaces.items, secrets.items, options.gateway_addresses);
-    try watchChanges(gpa, client, &.{
-        .{ .path = "/apis/gateway.networking.k8s.io/v1/gatewayclasses", .resource_version = class_rv },
-        .{ .path = "/apis/gateway.networking.k8s.io/v1/gateways", .resource_version = gateway_rv },
+    return watchChanges(gpa, client, &.{
+        .{ .path = "/apis/discovery.k8s.io/v1/endpointslices", .resource_version = slice_rv },
+        .{ .path = "/api/v1/services", .resource_version = service_rv },
         .{ .path = "/apis/gateway.networking.k8s.io/v1/httproutes", .resource_version = route_rv },
         .{ .path = "/apis/gateway.networking.k8s.io/v1/grpcroutes", .resource_version = grpc_route_rv },
-        .{ .path = "/api/v1/services", .resource_version = service_rv },
-        .{ .path = "/apis/discovery.k8s.io/v1/endpointslices", .resource_version = slice_rv },
+        .{ .path = "/apis/gateway.networking.k8s.io/v1/gateways", .resource_version = gateway_rv },
         .{ .path = "/api/v1/namespaces", .resource_version = namespace_rv },
         .{ .path = "/apis/gateway.networking.k8s.io/v1beta1/referencegrants", .resource_version = grant_rv },
+        .{ .path = "/apis/gateway.networking.k8s.io/v1/gatewayclasses", .resource_version = class_rv },
     }, secret_watches.items);
 }
 
@@ -430,7 +430,7 @@ fn stringField(value: std.json.Value, name: []const u8, fallback: []const u8) []
 const WatchTarget = struct { path: []const u8, resource_version: []const u8 };
 const WatchState = struct { changed: bool = false };
 
-fn watchChanges(allocator: std.mem.Allocator, client: *kube.Client, targets: []const WatchTarget, secret_targets: []const WatchTarget) !void {
+fn watchChanges(allocator: std.mem.Allocator, client: *kube.Client, targets: []const WatchTarget, secret_targets: []const WatchTarget) !bool {
     var state: WatchState = .{};
     for (targets) |target| {
         const encoded = try percentEncode(allocator, target.resource_version);
@@ -441,7 +441,7 @@ fn watchChanges(allocator: std.mem.Allocator, client: *kube.Client, targets: []c
             error.KubernetesResourceVersionExpired => return err,
             else => return err,
         };
-        if (state.changed) return;
+        if (state.changed) return true;
     }
     for (secret_targets) |target| {
         const encoded = try percentEncode(allocator, target.resource_version);
@@ -449,8 +449,9 @@ fn watchChanges(allocator: std.mem.Allocator, client: *kube.Client, targets: []c
         const path = try std.fmt.allocPrint(allocator, "{s}?watch=true&allowWatchBookmarks=true&timeoutSeconds=1&resourceVersion={s}", .{ target.path, encoded });
         defer allocator.free(path);
         try client.watch(path, &state, onWatchEvent);
-        if (state.changed) return;
+        if (state.changed) return true;
     }
+    return false;
 }
 
 fn watchAlreadyAdded(targets: []const WatchTarget, path: []const u8) bool {

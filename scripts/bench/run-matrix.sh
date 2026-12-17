@@ -63,4 +63,5 @@ for service in seimbang haproxy traefik; do
       --output "/results/$service/http1-keepalive/run-$run"
   done
 done
+python3 "$root/scripts/bench/report.py" --artifacts "$output" --output "$output/report"
 printf 'benchmark artifacts: %s\n' "$output"

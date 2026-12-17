@@ -44,6 +44,21 @@ for a private CA. Install pinned Python requirements from
 `tests/interop-requirements.txt`. `grpc_load.py` reports completed operations,
 errors, operations per second, mean, p50, and p99 latency. Streaming latency
 measures response intervals; unary latency measures each RPC round trip.
+`round_trip_ms_*` reports the send-to-response time so delayed origins are
+distinguished from deliberate pacing.
+
+`summarize_h2load.py` validates raw h2load logs and generator output before
+writing `summary.json`. It rejects empty or truncated logs, non-2xx/3xx statuses,
+wrong response payload sizes, missed arrivals, missing or wrong application
+protocols, and saturated generators. Set `BENCH_TLS_ARRIVAL=smooth` to distribute
+new TLS connections across fractional periods instead of whole-second bursts;
+the metadata records the selected arrival mode. Set `BENCH_PROFILE` to label
+default and tuned configurations separately.
+
+`report.py --artifacts DIR --output DIR` collects run artifacts into versioned
+`report.json`, `report.csv`, and `report.md` files grouped by target, scenario,
+profile, and resource limits. `tests/bench_reports.py` exercises valid and
+invalid fixture cases without a running proxy or origin.
 
 Keep load generator and origin resources separate from proxy resources for
 release comparisons. Record CPU affinity, memory limit, kernel, proxy versions,

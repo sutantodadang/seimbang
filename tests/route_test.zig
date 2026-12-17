@@ -40,7 +40,7 @@ test "selection state rebinds when a reload adds groups" {
     var state = try route.SelectionState.init(std.testing.allocator, 1);
     defer state.deinit(std.testing.allocator);
     try state.bind(std.testing.allocator, 2, 3);
-    try std.testing.expectEqual(@as(usize, 3), state.cursors.len);
+    try std.testing.expectEqual(@as(usize, 3), state.count);
     try std.testing.expectEqual(@as(u64, 2), state.generation);
     try state.bind(std.testing.allocator, 3, 3);
     try std.testing.expectEqual(@as(u64, 3), state.generation);
@@ -70,8 +70,8 @@ test "route precedence and path boundaries through the compiled table" {
     try std.testing.expect(!route.validPathEncoding("/api%zz"));
     try std.testing.expect(built.table.match(0, .{ .host = "other.test", .path = "/api%2Fv2" }) == null);
 
-    var cursors = [_]u32{ 0, 0, 0, 0 };
-    var state: route.SelectionState = .{ .cursors = &cursors };
+    var state = try route.SelectionState.init(std.testing.allocator, built.cfg.groups.len);
+    defer state.deinit(std.testing.allocator);
     const sel = route.select(&state, built.cfg.groups, built.cfg.routes[3].backends, &built.registry, 0);
     try std.testing.expectEqual(@as(usize, 2), sel.endpoint.group);
 }
