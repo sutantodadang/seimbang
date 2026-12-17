@@ -114,6 +114,28 @@ pub fn writeMetrics(w: *Io.Writer, state: *State) !void {
         \\# TYPE seimbang_config_rejections_total counter
         \\# HELP seimbang_ready Whether the proxy can serve its active generation.
         \\# TYPE seimbang_ready gauge
+        \\# HELP seimbang_upstream_pool_acquisitions_total Upstream pool acquisitions.
+        \\# TYPE seimbang_upstream_pool_acquisitions_total counter
+        \\# HELP seimbang_upstream_pool_lock_wait_seconds Total upstream pool lock wait time.
+        \\# TYPE seimbang_upstream_pool_lock_wait_seconds counter
+        \\# HELP seimbang_upstream_pool_scanned_pools_total Upstream pools scanned during expiry sweeps.
+        \\# TYPE seimbang_upstream_pool_scanned_pools_total counter
+        \\# HELP seimbang_upstream_pool_idle_hits_total Reused idle upstream connections.
+        \\# TYPE seimbang_upstream_pool_idle_hits_total counter
+        \\# HELP seimbang_upstream_pool_dials_total Upstream dial reservations.
+        \\# TYPE seimbang_upstream_pool_dials_total counter
+        \\# HELP seimbang_upstream_pool_dial_failures_total Failed upstream dial reservations.
+        \\# TYPE seimbang_upstream_pool_dial_failures_total counter
+        \\# HELP seimbang_upstream_pool_capacity_rejections_total Refused upstream acquisitions at capacity.
+        \\# TYPE seimbang_upstream_pool_capacity_rejections_total counter
+        \\# HELP seimbang_upstream_pool_expired_idle_total Expired idle upstream connections reclaimed.
+        \\# TYPE seimbang_upstream_pool_expired_idle_total counter
+        \\# HELP seimbang_upstream_pool_endpoints Indexed upstream endpoint pools.
+        \\# TYPE seimbang_upstream_pool_endpoints gauge
+        \\# HELP seimbang_upstream_pool_idle_connections Idle upstream connections held in pools.
+        \\# TYPE seimbang_upstream_pool_idle_connections gauge
+        \\# HELP seimbang_upstream_pool_open_connections Open upstream connections across pools.
+        \\# TYPE seimbang_upstream_pool_open_connections gauge
         \\
     );
     try w.print("seimbang_requests_total {d}\n", .{s.requests_total});
