@@ -116,8 +116,8 @@ pub fn writeMetrics(w: *Io.Writer, state: *State) !void {
         \\# TYPE seimbang_ready gauge
         \\# HELP seimbang_upstream_pool_acquisitions_total Upstream pool acquisitions.
         \\# TYPE seimbang_upstream_pool_acquisitions_total counter
-        \\# HELP seimbang_upstream_pool_lock_wait_seconds Total upstream pool lock wait time.
-        \\# TYPE seimbang_upstream_pool_lock_wait_seconds counter
+        \\# HELP seimbang_upstream_pool_lock_wait_seconds_total Total upstream pool lock wait time.
+        \\# TYPE seimbang_upstream_pool_lock_wait_seconds_total counter
         \\# HELP seimbang_upstream_pool_scanned_pools_total Upstream pools scanned during expiry sweeps.
         \\# TYPE seimbang_upstream_pool_scanned_pools_total counter
         \\# HELP seimbang_upstream_pool_idle_hits_total Reused idle upstream connections.
@@ -154,7 +154,7 @@ pub fn writeMetrics(w: *Io.Writer, state: *State) !void {
         const p = pools.stats();
         try w.print(
             \\seimbang_upstream_pool_acquisitions_total {d}
-            \\seimbang_upstream_pool_lock_wait_seconds {d:.6}
+            \\seimbang_upstream_pool_lock_wait_seconds_total {d:.6}
             \\seimbang_upstream_pool_scanned_pools_total {d}
             \\seimbang_upstream_pool_idle_hits_total {d}
             \\seimbang_upstream_pool_dials_total {d}
