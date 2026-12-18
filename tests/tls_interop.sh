@@ -143,6 +143,73 @@ with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
         assert rotated.returncode == 0 and json.loads(rotated.stdout)["generation"] == 2, rotated
         assert exchange(public, "localhost", ssl.TLSVersion.TLSv1_3, replacement["cert_file"])[0] == peer_fingerprint(replacement["cert_file"])
 
+        # Pin the generation with an incomplete ClientHello, rotate, then finish the old handshake.
+        old_context = ssl.create_default_context(cafile=replacement["cert_file"])
+        old_context.set_alpn_protocols(["http/1.1"])
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        old_ssl = old_context.wrap_bio(incoming, outgoing, server_hostname="localhost")
+        try:
+            old_ssl.do_handshake()
+            raise AssertionError("ClientHello should wait for ServerHello")
+        except ssl.SSLWantReadError:
+            pass
+        hello = outgoing.read()
+        old_der_fp = peer_fingerprint(replacement["cert_file"])
+        with socket.create_connection(("127.0.0.1", public), timeout=3) as pinned:
+            pinned.sendall(hello[:7])
+            time.sleep(0.1)
+            config["listeners"][0]["certificates"][0] = first
+            path.write_text(json.dumps(config))
+            rotated_again = command("reload")
+            assert rotated_again.returncode == 0 and json.loads(rotated_again.stdout)["generation"] == 3, rotated_again
+            pinned.sendall(hello[7:])
+            pinned.settimeout(3)
+            while True:
+                try:
+                    old_ssl.do_handshake()
+                    break
+                except ssl.SSLWantReadError:
+                    while True:
+                        pending = outgoing.read()
+                        if not pending:
+                            break
+                        pinned.sendall(pending)
+                    data = pinned.recv(4096)
+                    assert data, "in-flight handshake closed after rotation"
+                    incoming.write(data)
+            pending = outgoing.read()
+            if pending:
+                pinned.sendall(pending)
+            assert hashlib.sha256(old_ssl.getpeercert(binary_form=True)).hexdigest() == old_der_fp
+            old_ssl.write(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            pinned.sendall(outgoing.read())
+            response = b""
+            while True:
+                pending = outgoing.read()
+                if pending:
+                    pinned.sendall(pending)
+                try:
+                    data = pinned.recv(4096)
+                except socket.timeout:
+                    break
+                if not data:
+                    break
+                incoming.write(data)
+                try:
+                    response += old_ssl.read(4096)
+                except ssl.SSLWantReadError:
+                    pass
+                except ssl.SSLZeroReturnError:
+                    break
+            assert b" 200 " in response and response.endswith(b"https"), response
+        assert exchange(public, "localhost", ssl.TLSVersion.TLSv1_3, first["cert_file"])[0] == peer_fingerprint(first["cert_file"])
+
+        config["listeners"][0]["certificates"][0] = {**first, "key_file": replacement["key_file"]}
+        path.write_text(json.dumps(config))
+        rejected_again = command("reload")
+        assert rejected_again.returncode != 0 and "CertificateKeyMismatch" in json.loads(rejected_again.stdout)["error"], rejected_again
+        assert exchange(public, "localhost", ssl.TLSVersion.TLSv1_3, first["cert_file"])[0] == peer_fingerprint(first["cert_file"])
+
         with socket.create_connection(("127.0.0.1", public), timeout=3) as slow:
             started = time.monotonic()
             alert = slow.recv(64)

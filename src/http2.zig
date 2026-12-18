@@ -27,6 +27,7 @@ pub const Link = struct {
     streams: std.AutoHashMapUnmanaged(u31, *Stream) = .empty,
     closed: bool = false,
     draining: bool = false,
+    goaway_received: bool = false,
 
     pub fn init(self: *Link, allocator: std.mem.Allocator, conn: *http1.Conn, idle_ms: u32, dispatch: ?Dispatch) !void {
         self.* = .{
@@ -40,6 +41,7 @@ pub const Link = struct {
                 .onData = onData,
                 .onStreamEnd = onEnd,
                 .onReset = onReset,
+                .onGoaway = onGoaway,
             }),
         };
         self.session.manualStreamCredit = true;
@@ -98,6 +100,23 @@ pub const Link = struct {
         try self.session.beginGracefulShutdown();
         try self.session.finishGracefulShutdown();
         try self.flush();
+    }
+
+    pub const Use = enum { ready, full, retired };
+
+    /// Capacity check for a shared client session before opening another stream.
+    pub fn useState(self: *Link, stream_limit: usize) Use {
+        const io = self.conn.io;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.closed or self.draining or self.goaway_received) return .retired;
+        if (self.streams.count() >= @min(max_streams, stream_limit)) return .full;
+        if (self.session.activeLocalStreams >= self.session.peerSettings.maxConcurrentStreams) return .full;
+        return .ready;
+    }
+
+    pub fn closeSocket(self: *Link) void {
+        self.conn.stream.shutdown(self.conn.io, .both) catch {};
     }
 
     pub fn newStream(self: *Link) !*Stream {
@@ -163,6 +182,10 @@ pub const Link = struct {
 
     fn onReset(ctx: ?*anyopaque, id: u31, _: u32) void {
         if (fromContext(ctx).streams.get(id)) |stream| stream.reset_received = true;
+    }
+
+    fn onGoaway(ctx: ?*anyopaque, _: u31, _: u32, _: []const u8) void {
+        fromContext(ctx).goaway_received = true;
     }
 };
 

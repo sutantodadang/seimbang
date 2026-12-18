@@ -83,6 +83,10 @@ Python dependencies in a virtual environment.
 python -m pip install -r tests/interop-requirements.txt
 python tests/http2_interop.py zig-out/bin/seimbang
 python tests/grpc_interop.py zig-out/bin/seimbang
+python tests/h2_reuse.py zig-out/bin/seimbang
+python tests/health_probe.py zig-out/bin/seimbang
+python tests/bench_grpc_load.py
+python tests/bench_reports.py
 python tests/soak_release.py --proxy zig-out/bin/seimbang --duration 7200
 ```
 
@@ -215,16 +219,19 @@ locally as a release gate; it is not part of CI.
 ## Limits and known gaps
 
 - Linux uses ZIO with epoll by default and an opt-in `io_uring` build.
-  `workers` sets the runtime executor count and `max_connections` bounds
-  admission. Shutdown stops acceptance, sends HTTP/2 GOAWAY, drains active
-  sessions for up to three seconds, and cancels remaining work.
+  Explicit `workers` sets the runtime executor count; when omitted, Linux sizes
+  workers from the cgroup CPU quota. `max_connections` bounds admission.
+  Shutdown stops acceptance, sends HTTP/2 GOAWAY, drains active sessions for up
+  to three seconds, and cancels remaining work.
 - Linux TCP dials use nonblocking sockets with a shared deadline across DNS
   results. The OS resolver controls DNS timeout separately. Existing pooled
   connections continue using their current address until expired or closed.
 - TLS and HTTP/2 require Linux. Clients that omit ALPN use HTTP/1.1 on TLS
   listeners. Cleartext HTTP/2 listeners require prior knowledge.
-- Each HTTP/2 upstream exchange uses a dedicated bounded origin connection.
-  Multiple client streams can share a single connection to the proxy.
+- HTTP/2 origin sessions are shared by multiplexed streams within the upstream
+  connection quotas, are keyed by endpoint, protocol, and TLS policy generation,
+  and drain on GOAWAY or disconnect. Multiple client streams can share a single
+  connection to the proxy.
 - The Windows `std.Io.Threaded` backend does not implement timed reads/writes,
   so header and streaming deadline enforcement runs on Linux. Windows is compile
   evidence only; the loopback suite runs on Linux.

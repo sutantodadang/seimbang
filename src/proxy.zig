@@ -14,6 +14,8 @@ const http1 = @import("http1.zig");
 const http2 = if (linux) @import("http2.zig") else struct {};
 const grpc = if (linux) @import("grpc.zig") else struct {};
 const http2_http1 = if (linux) @import("http2_http1.zig") else struct {};
+const h2_sessions = if (linux) @import("h2_sessions.zig") else struct {};
+const H2SessionPool = if (linux) h2_sessions.Pool else struct {};
 const netutil = @import("netutil.zig");
 const upstream = @import("upstream.zig");
 const tls = @import("tls.zig");
@@ -30,6 +32,7 @@ const Ctx = struct {
     io: Io,
     store: *config_store.Store,
     pools: *upstream.Pools,
+    h2: *H2SessionPool,
     counters: *telemetry.Counters,
     config_path: []const u8,
     managed: bool,
@@ -45,13 +48,15 @@ const Ctx = struct {
     bound: []const admin.BoundListener,
     shutdown: *Io.Semaphore,
     draining: Io.Event = .unset,
+    active_probes: std.atomic.Value(usize) = .init(0),
 };
 
 pub fn serve(init: std.process.Init, options: ServeOptions) !void {
     const gpa = init.gpa;
 
     var cfg = try loadConfig(gpa, init.io, options.config_path, options.managed);
-    const runtime = if (linux) zio.Runtime.init(gpa, .{ .executors = .exact(@intCast(cfg.workers)) }) catch |err| {
+    const worker_count = if (cfg.workers_explicit) cfg.workers else detectCpuWorkers(gpa, init.io, cfg.workers);
+    const runtime = if (linux) zio.Runtime.init(gpa, .{ .executors = .exact(@intCast(worker_count)) }) catch |err| {
         cfg.deinit();
         return err;
     } else {};
@@ -66,6 +71,8 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
 
     var pools = try upstream.Pools.init(gpa, io, snap.config.groups, snap.config.limits);
     defer pools.deinit();
+    var h2_pool: H2SessionPool = if (linux) try h2_sessions.Pool.init(gpa, io, &pools) else .{};
+    defer if (linux) h2_pool.deinit();
 
     var counters: telemetry.Counters = .{};
     var servers = std.ArrayList(net.Server).empty;
@@ -113,6 +120,7 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
         .io = io,
         .store = &store,
         .pools = &pools,
+        .h2 = &h2_pool,
         .counters = &counters,
         .config_path = options.config_path,
         .managed = options.managed,
@@ -130,6 +138,7 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
         .counters = &counters,
         .bound = bound.items,
         .ready = &ready,
+        .pools = &pools,
     };
     var admin_server: ?net.Server = null;
     if (snap.config.admin) |a| {
@@ -160,7 +169,6 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
     }
     defer if (control) |*c| c.deinit(io);
 
-    const worker_count = snap.config.workers;
     var listeners: Io.Group = .init;
     defer {
         ready.store(false, .release);
@@ -194,57 +202,151 @@ pub fn serve(init: std.process.Init, options: ServeOptions) !void {
     std.log.info("Seimbang stopped", .{});
 }
 
+/// Explicit worker counts win. Otherwise size the executor pool from the
+/// container CPU quota so a 2-CPU allocation is not served by one worker.
+fn detectCpuWorkers(gpa: std.mem.Allocator, io: Io, fallback: u32) u32 {
+    if (builtin.os.tag != .linux) return fallback;
+    if (std.Io.Dir.cwd().readFileAlloc(io, "/sys/fs/cgroup/cpu.max", gpa, .limited(128))) |text| {
+        defer gpa.free(text);
+        if (parseCpuMax(text)) |workers| return workers;
+    } else |_| {}
+    const quota_text = std.Io.Dir.cwd().readFileAlloc(io, "/sys/fs/cgroup/cpu/cpu.cfs_quota_us", gpa, .limited(64)) catch return fallback;
+    defer gpa.free(quota_text);
+    const period_text = std.Io.Dir.cwd().readFileAlloc(io, "/sys/fs/cgroup/cpu/cpu.cfs_period_us", gpa, .limited(64)) catch return fallback;
+    defer gpa.free(period_text);
+    const quota = std.fmt.parseInt(i64, std.mem.trim(u8, quota_text, " \t\r\n"), 10) catch return fallback;
+    const period = std.fmt.parseInt(i64, std.mem.trim(u8, period_text, " \t\r\n"), 10) catch return fallback;
+    return workersFromQuota(quota, period) orelse fallback;
+}
+
+fn parseCpuMax(text: []const u8) ?u32 {
+    var tokens = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    const quota_text = tokens.next() orelse return null;
+    const period_text = tokens.next() orelse return null;
+    if (std.mem.eql(u8, quota_text, "max")) return null;
+    const quota = std.fmt.parseInt(i64, quota_text, 10) catch return null;
+    const period = std.fmt.parseInt(i64, period_text, 10) catch return null;
+    return workersFromQuota(quota, period);
+}
+
+fn workersFromQuota(quota: i64, period: i64) ?u32 {
+    if (quota <= 0 or period <= 0) return null;
+    const rounded = @divFloor(quota + period - 1, period);
+    return @intCast(@min(@as(i64, 64), @max(@as(i64, 1), rounded)));
+}
+
+test "CPU quota defaults round fractional cores up and clamp to worker limits" {
+    try std.testing.expectEqual(@as(?u32, null), parseCpuMax("max 100000\n"));
+    try std.testing.expectEqual(@as(?u32, null), parseCpuMax("0 100000\n"));
+    try std.testing.expectEqual(@as(?u32, 1), parseCpuMax("50000 100000\n"));
+    try std.testing.expectEqual(@as(?u32, 2), parseCpuMax("200000 100000\n"));
+    try std.testing.expectEqual(@as(?u32, 3), parseCpuMax("250000 100000\n"));
+    try std.testing.expectEqual(@as(?u32, 64), workersFromQuota(128 * 100000, 100000));
+    try std.testing.expectEqual(@as(?u32, null), workersFromQuota(-1, 100000));
+}
+
 fn loadConfig(gpa: std.mem.Allocator, io: Io, path: []const u8, managed: bool) !config.Config {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
     defer gpa.free(bytes);
     return if (managed) config.parseManaged(gpa, bytes) else config.parse(gpa, bytes);
 }
 
-/// Bounded standalone active health checks. One thread probes endpoints that
-/// opt in with `health.interval_ms`; passive failures still recover on their own.
+const ProbeSlot = struct {
+    group: usize,
+    endpoint: usize,
+    next_due_ns: i96,
+};
+
+const max_probe_concurrency = 8;
+
+fn probeTask(ctx: *Ctx, snap: *config_store.Snapshot, group_index: usize, endpoint_index: usize) void {
+    defer {
+        _ = ctx.active_probes.fetchSub(1, .monotonic);
+        ctx.store.release(snap);
+    }
+    probeEndpoint(ctx, snap, group_index, endpoint_index);
+}
+
+fn probeEndpoint(ctx: *Ctx, snap: *config_store.Snapshot, group_index: usize, endpoint_index: usize) void {
+    const group = snap.config.groups[group_index];
+    const endpoint = group.endpoints[endpoint_index];
+    const interval_ms = group.health.interval_ms;
+    const h2_origin = group.protocol == .h2c or group.protocol == .h2_tls;
+    const policy: ?tls.UpstreamPolicy = if (snap.tls_material.roots[group_index]) |roots| .{
+        .roots = roots,
+        .name = group.server_name orelse endpoint.host,
+        .h2 = group.protocol == .h2_tls,
+    } else null;
+    const healthy = if (linux and h2_origin)
+        probeGrpc(ctx, endpoint, group.health.grpc_service, interval_ms, policy)
+    else
+        health.probeHttp(ctx.allocator, ctx.io, endpoint.host, endpoint.port, group.health.path, interval_ms, policy, linux);
+    if (healthy) {
+        snap.registry.setConfigured(group_index, endpoint_index, true);
+        snap.registry.markSuccess(group_index, endpoint_index);
+    } else {
+        snap.registry.setConfigured(group_index, endpoint_index, false);
+        snap.registry.markFailure(group_index, endpoint_index, nowNs(ctx.io));
+    }
+}
+
+/// Bounded standalone active health checks. Each endpoint keeps its own due
+/// time and probes run in bounded concurrent batches; late results update only
+/// the pinned generation snapshot they were started with.
 fn probeLoop(ctx: *Ctx) void {
     const io = ctx.io;
+    var slots: std.ArrayList(ProbeSlot) = .empty;
+    defer slots.deinit(ctx.allocator);
+    var generation: u64 = 0;
     while (ctx.running.load(.acquire)) {
         const snap = ctx.store.acquire();
-        var interval_ms: u32 = 0;
-        for (snap.config.groups) |group| {
-            if (group.health.interval_ms != 0 and
-                (interval_ms == 0 or group.health.interval_ms < interval_ms))
-            {
-                interval_ms = group.health.interval_ms;
+        const now = Io.Timestamp.now(io, .awake).nanoseconds;
+        if (snap.generation != generation) {
+            slots.clearRetainingCapacity();
+            for (snap.config.groups, 0..) |group, gi| {
+                if (group.health.interval_ms == 0) continue;
+                const h2_origin = group.protocol == .h2c or group.protocol == .h2_tls;
+                if (h2_origin and !linux) continue;
+                for (group.endpoints, 0..) |_, ei| {
+                    slots.append(ctx.allocator, .{ .group = gi, .endpoint = ei, .next_due_ns = now }) catch break;
+                }
             }
+            generation = snap.generation;
         }
-        if (interval_ms == 0) {
+        if (slots.items.len == 0) {
             ctx.store.release(snap);
             Io.sleep(io, Io.Duration.fromSeconds(1), .awake) catch return;
             continue;
         }
-        for (snap.config.groups, 0..) |group, gi| {
-            if (group.health.interval_ms == 0) continue;
-            const h2_origin = group.protocol == .h2c or group.protocol == .h2_tls;
-            if (h2_origin and !linux) continue;
-            for (group.endpoints, 0..) |endpoint, ei| {
-                if (!ctx.running.load(.acquire)) break;
-                const policy: ?tls.UpstreamPolicy = if (snap.tls_material.roots[gi]) |roots| .{
-                    .roots = roots,
-                    .name = group.server_name orelse endpoint.host,
-                    .h2 = group.protocol == .h2_tls,
-                } else null;
-                const healthy = if (linux and h2_origin)
-                    probeGrpc(ctx, endpoint, group.health.grpc_service, interval_ms, policy)
-                else
-                    health.probeHttp(ctx.allocator, io, endpoint.host, endpoint.port, group.health.path, interval_ms, policy, linux);
-                if (healthy) {
-                    snap.registry.setConfigured(gi, ei, true);
-                    snap.registry.markSuccess(gi, ei);
-                } else {
-                    snap.registry.setConfigured(gi, ei, false);
-                    snap.registry.markFailure(gi, ei, nowNs(io));
-                }
-            }
+        var next_due: i96 = std.math.maxInt(i96);
+        var due_count: usize = 0;
+        for (slots.items) |*slot| {
+            if (slot.next_due_ns <= now) due_count += 1 else next_due = @min(next_due, slot.next_due_ns);
+        }
+        if (due_count == 0) {
+            ctx.store.release(snap);
+            const wait_ns = @max(@as(i96, 0), next_due - now);
+            const wait_ms: i64 = @intCast(@min(@divTrunc(wait_ns, std.time.ns_per_ms), 1000));
+            Io.sleep(io, Io.Duration.fromMilliseconds(@max(@as(i64, 1), wait_ms)), .awake) catch return;
+            continue;
+        }
+        var launched: usize = 0;
+        for (slots.items) |*slot| {
+            if (slot.next_due_ns > now) continue;
+            if (ctx.active_probes.load(.monotonic) >= max_probe_concurrency) break;
+            const interval_ms = snap.config.groups[slot.group].health.interval_ms;
+            const probe_snap = ctx.store.acquire();
+            _ = ctx.active_probes.fetchAdd(1, .monotonic);
+            ctx.clients.concurrent(io, probeTask, .{ ctx, probe_snap, slot.group, slot.endpoint }) catch {
+                _ = ctx.active_probes.fetchSub(1, .monotonic);
+                ctx.store.release(probe_snap);
+                continue;
+            };
+            slot.next_due_ns = now + @as(i96, interval_ms) * std.time.ns_per_ms;
+            launched += 1;
         }
         ctx.store.release(snap);
-        Io.sleep(io, Io.Duration.fromMilliseconds(interval_ms), .awake) catch return;
+        if (launched == 0) Io.sleep(io, Io.Duration.fromMilliseconds(10), .awake) catch return;
     }
 }
 
@@ -476,7 +578,7 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
             .name = group.server_name orelse endpoint.host,
         } else null;
         var key = upstream.keyFor(group.name, endpoint);
-        if (policy != null) key.endpoint = std.hash.Wyhash.hash(key.endpoint, std.mem.asBytes(&snap.generation));
+        if (policy != null) key = upstream.scopedToGeneration(key, snap.generation);
 
         var maybe_conn: ?*upstream.Connection = null;
         var reusable = false;
@@ -679,7 +781,7 @@ const H2Routes = struct {
         } else null;
         var key = upstream.keyFor(group.name, endpoint);
         if (h2_upstream) key.endpoint = std.hash.Wyhash.hash(key.endpoint, "h2");
-        if (policy != null) key.endpoint = std.hash.Wyhash.hash(key.endpoint, std.mem.asBytes(&snap.generation));
+        if (policy != null) key = upstream.scopedToGeneration(key, snap.generation);
 
         var connect_ms = limits.connect_timeout_ms;
         if (deadline_at) |at| {
@@ -688,10 +790,50 @@ const H2Routes = struct {
             connect_ms = @intCast(@min(connect_ms, @divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
         }
         if (client.isCanceled()) return;
+        var peer_buf: [64]u8 = undefined;
+        const peer = peerText(client.link.conn.stream, &peer_buf);
+        const public_scheme = if (client.link.conn.transport == null) "http" else "https";
+        var h2_lease: ?h2_sessions.Lease = null;
+        defer if (h2_lease) |*lease| lease.release();
+
+        if (h2_upstream) {
+            switch (ctx.h2.acquire(key, endpoint, connect_ms, policy, limits.stream_idle_timeout_ms, client) catch |err| {
+                if (err == error.Canceled or client.isCanceled()) return;
+                snap.registry.markFailure(ref.group, ref.endpoint, nowNs(io));
+                _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
+                if (err == error.Timeout and deadline_at != null) return self.respond(client, true, 504, .deadline_exceeded);
+                return self.respond(client, native, if (err == error.Timeout) 504 else 502, .unavailable);
+            }) {
+                .lease => |lease| h2_lease = lease,
+                .capacity => return self.respond(client, native, 503, .resource_exhausted),
+            }
+            if (client.isCanceled()) return;
+            snap.registry.markSuccess(ref.group, ref.endpoint);
+            ctx.store.release(snap);
+            pinned = false;
+            const status = grpc.forwardStream(
+                client,
+                h2_lease.?.stream,
+                first,
+                if (protocol == .h2_tls) "https" else "http",
+                peer,
+                public_scheme,
+                limits.stream_idle_timeout_ms,
+                deadline_at,
+                native,
+            ) catch |err| {
+                if (err == error.Canceled or client.isCanceled()) return;
+                _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
+                return self.respond(client, native, if (err == error.Timeout) 504 else 502, if (err == error.Timeout and deadline_at != null) .deadline_exceeded else .unavailable);
+            };
+            ctx.counters.onResponse(status);
+            return;
+        }
+
         const origin = switch (ctx.pools.acquire(key)) {
             .connection => |pooled| pooled,
             .capacity => return self.respond(client, native, 503, .resource_exhausted),
-            .dial => dialHttp2(ctx, client, endpoint, connect_ms, policy) catch |err| {
+            .dial => upstream.dial(ctx.allocator, io, endpoint, connect_ms, policy, true) catch |err| {
                 ctx.pools.dialFailed(key);
                 if (err == error.Canceled or client.isCanceled()) return;
                 snap.registry.markFailure(ref.group, ref.endpoint, nowNs(io));
@@ -706,13 +848,7 @@ const H2Routes = struct {
         ctx.store.release(snap);
         pinned = false;
 
-        var peer_buf: [64]u8 = undefined;
-        const peer = peerText(client.link.conn.stream, &peer_buf);
-        const public_scheme = if (client.link.conn.transport == null) "http" else "https";
-        const status = (if (h2_upstream)
-            grpc.forward(client, &origin.conn, first, if (protocol == .h2_tls) "https" else "http", peer, public_scheme, limits.stream_idle_timeout_ms, deadline_at, native)
-        else
-            http2_http1.forward(client, &origin.conn, first, method, target, authority, peer, public_scheme, request_modifier, response_modifier, ms(limits.stream_idle_timeout_ms))) catch |err| {
+        const status = http2_http1.forward(client, &origin.conn, first, method, target, authority, peer, public_scheme, request_modifier, response_modifier, ms(limits.stream_idle_timeout_ms)) catch |err| {
             if (err == error.Canceled or client.isCanceled()) return;
             _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
             return self.respond(client, native, if (err == error.Timeout) 504 else 502, if (err == error.Timeout and deadline_at != null) .deadline_exceeded else .unavailable);
@@ -752,25 +888,6 @@ fn cloneHeaderModifier(allocator: std.mem.Allocator, value: ?config.HeaderModifi
     const remove = try allocator.alloc([]const u8, modifier.remove.len);
     for (remove, modifier.remove) |*copy, name| copy.* = try allocator.dupe(u8, name);
     return .{ .add = add, .set = set, .remove = remove };
-}
-
-fn dialHttp2(ctx: *Ctx, client: *http2.Stream, endpoint: config.Endpoint, timeout_ms: u32, policy: ?tls.UpstreamPolicy) !*upstream.Connection {
-    const Result = union(enum) { connected: anyerror!*upstream.Connection, disconnected: Io.Cancelable!void };
-    var results: [2]Result = undefined;
-    var select = Io.Select(Result).init(ctx.io, &results);
-    defer while (select.cancel()) |result| switch (result) {
-        .connected => |opened| if (opened) |conn| {
-            conn.conn.close();
-            ctx.allocator.destroy(conn);
-        } else |_| {},
-        .disconnected => {},
-    };
-    try select.concurrent(.disconnected, http2.Stream.waitForCancel, .{client});
-    try select.concurrent(.connected, upstream.dial, .{ ctx.allocator, ctx.io, endpoint, timeout_ms, policy, true });
-    return switch (try select.await()) {
-        .connected => |result| result,
-        .disconnected => error.Canceled,
-    };
 }
 
 fn serveHttp2(ctx: *Ctx, listener: usize, conn: *http1.Conn, idle_ms: u32) !void {

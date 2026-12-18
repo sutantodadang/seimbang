@@ -34,7 +34,10 @@ jobs:
       - run: python -m pip install -r tests/interop-requirements.txt
       - run: python tests/http2_interop.py zig-out/bin/seimbang
       - run: python tests/grpc_interop.py zig-out/bin/seimbang
+      - run: python tests/h2_reuse.py zig-out/bin/seimbang
+      - run: python tests/health_probe.py zig-out/bin/seimbang
       - run: python tests/bench_grpc_load.py
+      - run: python tests/bench_reports.py
       - run: zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
       - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
   cross-compile:
@@ -66,6 +69,9 @@ jobs:
       - run: python tests/kube_controller_integration.py zig-out/bin/seimbang zig-out/bin/seimbang-controller
       - run: python tests/http2_interop.py zig-out/bin/seimbang
       - run: python tests/grpc_interop.py zig-out/bin/seimbang
+      - run: python tests/h2_reuse.py zig-out/bin/seimbang
+      - run: python tests/health_probe.py zig-out/bin/seimbang
+      - run: python tests/bench_reports.py
   container:
     runs-on: ubuntu-latest
     steps:

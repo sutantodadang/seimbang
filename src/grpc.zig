@@ -109,13 +109,21 @@ pub fn header(fields: []const h2.Header, name: []const u8) ?[]const u8 {
 
 pub fn forward(client: *h2.Stream, origin_conn: *http1.Conn, initial: h2.HeaderBlock, scheme: []const u8, peer: []const u8, public_scheme: []const u8, idle_ms: u32, deadline_at: ?Io.Clock.Timestamp, native_grpc: bool) !u16 {
     const io = origin_conn.io;
-    const timeout: Io.Timeout = if (deadline_at) |value| .{ .deadline = value } else http1.timeoutMs(idle_ms);
     var link: h2.Link = undefined;
     try link.init(client.link.allocator, origin_conn, idle_ms, null);
     defer link.deinit();
     try link.start();
     const origin = try link.newStream();
     defer origin.deinit();
+    var reader = try Io.concurrent(io, h2.Link.readLoop, .{&link});
+    defer reader.cancel(io);
+    return forwardStream(client, origin, initial, scheme, peer, public_scheme, idle_ms, deadline_at, native_grpc);
+}
+
+/// Forwards one client exchange onto a stream of a shared origin session.
+pub fn forwardStream(client: *h2.Stream, origin: *h2.Stream, initial: h2.HeaderBlock, scheme: []const u8, peer: []const u8, public_scheme: []const u8, idle_ms: u32, deadline_at: ?Io.Clock.Timestamp, native_grpc: bool) !u16 {
+    const io = origin.link.conn.io;
+    const timeout: Io.Timeout = if (deadline_at) |value| .{ .deadline = value } else http1.timeoutMs(idle_ms);
 
     var fields: [128]h2.Header = undefined;
     var count: usize = 0;
@@ -136,8 +144,6 @@ pub fn forward(client: *h2.Stream, origin_conn: *http1.Conn, initial: h2.HeaderB
     var cancellation = try Io.concurrent(io, propagateCancel, .{ client, origin });
     defer cancellation.cancel(io);
     try origin.sendHeaders(fields[0 .. count + 2], initial.end);
-    var reader = try Io.concurrent(io, h2.Link.readLoop, .{&link});
-    defer reader.cancel(io);
     var up = if (!initial.end) try Io.concurrent(io, upload, .{ client, origin, timeout }) else null;
     defer if (up) |*task| task.cancel(io);
 
