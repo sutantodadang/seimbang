@@ -72,16 +72,8 @@ jobs:
       - uses: azure/setup-helm@v4
         with:
           version: v3.17.3
-      - name: Check chart version matches release tag
-        run: |
-          chart_version="$(awk '$1 == "version:" { print $2; exit }' charts/seimbang/Chart.yaml)"
-          app_version="$(awk '$1 == "appVersion:" { gsub(/[\"\047]/, "", $2); print $2; exit }' charts/seimbang/Chart.yaml)"
-          proxy_tag="$(awk '$1 == "tag:" { gsub(/[\"\047]/, "", $2); print $2; exit }' charts/seimbang/values.yaml)"
-          controller_tag="$(awk 'seen && $1 == "tag:" { gsub(/[\"\047]/, "", $2); print $2; exit } $1 == "controllerImage:" { seen=1 }' charts/seimbang/values.yaml)"
-          test "$chart_version" = "${GITHUB_REF_NAME#v}"
-          test "$app_version" = "${GITHUB_REF_NAME#v}"
-          test "$proxy_tag" = "$GITHUB_REF_NAME"
-          test "$controller_tag" = "$GITHUB_REF_NAME"
+      - name: Package and verify chart for release tag
+        run: bash scripts/package-chart.sh "$GITHUB_REF_NAME" dist
       - name: Build Linux artifacts and checksums
         run: |
           mkdir -p dist/amd64 dist/arm64
@@ -91,7 +83,6 @@ jobs:
           cp dist/arm64/bin/seimbang dist/seimbang-linux-arm64
           cp dist/amd64/bin/seimbang-controller dist/seimbang-controller-linux-amd64
           cp dist/arm64/bin/seimbang-controller dist/seimbang-controller-linux-arm64
-          helm package charts/seimbang --destination dist
           (cd dist && sha256sum seimbang-* > checksums.txt)
       - name: Log in to GHCR
         uses: docker/login-action@v3

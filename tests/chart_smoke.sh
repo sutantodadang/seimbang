@@ -39,4 +39,19 @@ digested="$(helm template seimbang "$chart" --namespace seimbang-system \
   --set controllerImage.digest=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)"
 grep -q 'image: "registry.example/seimbang@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' <<<"$digested"
 grep -q 'image: "registry.example/seimbang-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"' <<<"$digested"
-echo "Helm chart default, HTTPS, and digest-pinned renders passed"
+# Exercise the release path with a tag independent of the checkout defaults.
+out="$(mktemp -d)"
+trap 'rm -rf "$out"' EXIT
+bash "$(dirname "$0")/../scripts/package-chart.sh" v9.8.7-rc.1 "$out"
+archive="$out/seimbang-9.8.7-rc.1.tgz"
+metadata="$(helm show chart "$archive")"
+grep -Fxq 'version: 9.8.7-rc.1' <<<"$metadata"
+grep -Fxq 'appVersion: 9.8.7-rc.1' <<<"$metadata"
+rendered="$(helm template seimbang "$archive")"
+grep -Fq 'image: "ghcr.io/sutantodadang/seimbang:v9.8.7-rc.1"' <<<"$rendered"
+grep -Fq 'image: "ghcr.io/sutantodadang/seimbang-controller:v9.8.7-rc.1"' <<<"$rendered"
+if bash "$(dirname "$0")/../scripts/package-chart.sh" vbad "$out"; then
+  echo "Invalid release tag accepted" >&2
+  exit 1
+fi
+echo "Helm chart defaults, HTTPS, digest overrides and release packaging passed"
