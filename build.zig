@@ -120,7 +120,15 @@ fn tlsWithAlpn(b: *std.Build, dependency: *std.Build.Dependency) *std.Build.Modu
     );
     const sources = b.addWriteFiles();
     const patched = sources.addCopyDirectory(dependency.path("src"), "src", .{ .exclude_extensions = &.{ "handshake_server.zig", "handshake_client.zig" } });
-    _ = sources.add("src/handshake_server.zig", negotiated);
+    // TLS 1.2 does not start the server write cipher until ChangeCipherSpec
+    // at the end of clientFlight2Tls12. A chosen suite alone is insufficient.
+    const tls12_alert = replaceOnce(
+        b,
+        negotiated,
+        "try h.writeAlert(if (h.cipher_suite.validate()) |_| &h.cipher else |_| null, err);",
+        "if (err != error.WriteFailed) try h.writeAlert(null, err);",
+    );
+    _ = sources.add("src/handshake_server.zig", tls12_alert);
     const client_source = "src/handshake_client.zig";
     b.dependOnFileContents(dependency.path(client_source));
     const client = dir.readFileAlloc(b.graph.io, "handshake_client.zig", b.allocator, .limited(1 << 20)) catch @panic("cannot read pinned TLS client source");
