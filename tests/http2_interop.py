@@ -271,6 +271,21 @@ def main(binary):
                 assert response.read() == b"/ordinary-http1\n" + b"x" * 98304
                 http1.close()
                 verify_header_modifiers(public_plain)
+                # Client cancels after receiving the server's first TLS 1.2 flight.
+                # Subsequent connections must still work on the same process.
+                context = ssl.create_default_context(cafile=files["cert_file"])
+                context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+                outgoing = ssl.MemoryBIO()
+                client = context.wrap_bio(ssl.MemoryBIO(), outgoing, server_hostname="localhost")
+                with contextlib.suppress(ssl.SSLWantReadError):
+                    client.do_handshake()
+                with socket.create_connection(("127.0.0.1", public_tls), timeout=5) as tcp:
+                    tcp.sendall(outgoing.read())
+                    assert tcp.recv(4096), "expected TLS server response"
+                    tcp.shutdown(socket.SHUT_WR)
+                    while tcp.recv(4096):
+                        pass
+                assert process.poll() is None, "client cancellation stopped the proxy"
                 for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
                     tls = ssl.create_default_context(cafile=files["cert_file"])
                     tls.minimum_version = tls.maximum_version = version

@@ -1141,7 +1141,7 @@ fn pemBlockValid(pem: []const u8, begin: []const u8, end: []const u8) bool {
     return std.mem.trim(u8, pem[body_start..body_end], "\r\n\t ").len != 0;
 }
 
-fn decodeBase64(allocator: A, encoded: []const u8) ![]u8 {
+pub fn decodeBase64(allocator: A, encoded: []const u8) ![]u8 {
     const decoder = std.base64.standard.Decoder;
     const size = decoder.calcSizeForSlice(encoded) catch return error.InvalidKubernetesTlsSecret;
     const decoded = try allocator.alloc(u8, size);

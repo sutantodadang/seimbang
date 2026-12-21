@@ -197,6 +197,21 @@ pub const Material = struct {
     }
 };
 
+/// Check an individual Secret before it can invalidate a shared Gateway snapshot.
+pub fn validatePemPair(allocator: Allocator, io: Io, cert: []const u8, key: []const u8) !void {
+    if (!supported) return error.UnsupportedTlsPlatform;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const normalized = try normalizePrivateKeyPem(allocator, key);
+    defer {
+        std.crypto.secureZero(u8, normalized);
+        allocator.free(normalized);
+    }
+    var pair = try Pair.fromPem(arena.allocator(), cert, normalized);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair));
+    try validatePair(io, &pair, null);
+}
+
 fn validatePair(io: Io, pair: *const Pair, host: ?[]const u8) !void {
     if (pair.bundle.bytes.items.len == 0) return error.EmptyCertificateChain;
     const leaf = try (std.crypto.Certificate{ .buffer = pair.bundle.bytes.items, .index = 0 }).parse();

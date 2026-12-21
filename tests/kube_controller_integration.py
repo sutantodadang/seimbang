@@ -37,6 +37,8 @@ class Kubernetes(http.server.BaseHTTPRequestHandler):
     secret_missing = False
     route_status = None
     gateway_status = None
+    other_status = None
+    other_watched = False
     gateway_class_status = None
     status_patch_count = 0
     namespace_allowed = True
@@ -61,6 +63,9 @@ class Kubernetes(http.server.BaseHTTPRequestHandler):
         elif parsed.path == "/apis/gateway.networking.k8s.io/v1/namespaces/edge/gateways/public/status":
             Kubernetes.gateway_status = patch["status"]
             status = Kubernetes.gateway_status
+        elif parsed.path == "/apis/gateway.networking.k8s.io/v1/namespaces/edge/gateways/other/status":
+            Kubernetes.other_status = patch["status"]
+            status = Kubernetes.other_status
         else:
             self.send_error(404)
             return
@@ -77,20 +82,25 @@ class Kubernetes(http.server.BaseHTTPRequestHandler):
             self.send_error(401)
             return
         parsed = urlsplit(self.path)
-        if parsed.path == "/api/v1/namespaces/edge/secrets/web-cert":
-            Kubernetes.secret_fetched = True
-            if Kubernetes.secret_missing:
+        watching = parse_qs(parsed.query).get("watch") == ["true"]
+        if watching and parsed.path == "/api/v1/namespaces/edge/secrets/other-cert":
+            Kubernetes.other_watched = True
+        if not watching and parsed.path in ("/api/v1/namespaces/edge/secrets/web-cert", "/api/v1/namespaces/edge/secrets/other-cert"):
+            name = parsed.path.rsplit("/", 1)[1]
+            if name == "web-cert":
+                Kubernetes.secret_fetched = True
+            if name == "web-cert" and Kubernetes.secret_missing:
                 self.send_error(404)
                 return
-            cert_pem, key_pem = self.server.gateway_cert
-            body = json.dumps({"metadata": {"namespace": "edge", "name": "web-cert", "resourceVersion": "1"}, "type": "kubernetes.io/tls", "data": {"tls.crt": base64.b64encode(cert_pem).decode(), "tls.key": base64.b64encode(key_pem).decode()}}).encode()
+            cert_pem, key_pem = self.server.gateway_cert if name == "web-cert" else self.server.other_cert
+            body = json.dumps({"metadata": {"namespace": "edge", "name": name, "resourceVersion": "1"}, "type": "kubernetes.io/tls", "data": {"tls.crt": base64.b64encode(cert_pem).decode(), "tls.key": base64.b64encode(key_pem).decode()}}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
-        if parse_qs(parsed.query).get("watch") == ["true"]:
+        if watching:
             Kubernetes.watch_count += 1
             if not Kubernetes.event_sent:
                 Kubernetes.event_sent = True
@@ -119,6 +129,15 @@ class Kubernetes(http.server.BaseHTTPRequestHandler):
             "/apis/discovery.k8s.io/v1/endpointslices": [{"metadata": {"namespace": "apps", "labels": {"kubernetes.io/service-name": "api"}}, "ports": [{"port": self.server.origin_port}], "endpoints": [{"addresses": ["127.0.0.1"], "conditions": {"ready": True}}]}],
             "/apis/gateway.networking.k8s.io/v1beta1/referencegrants": [],
         }
+        if Kubernetes.gateway_present:
+            resources["/apis/gateway.networking.k8s.io/v1/gateways"].append({
+                "metadata": {"namespace": "edge", "name": "other", "resourceVersion": "1", "generation": 1},
+                "status": Kubernetes.other_status or {},
+                "spec": {"gatewayClassName": "seimbang", "listeners": [{
+                    "name": "other", "protocol": "HTTPS", "port": self.server.secure_port,
+                    "hostname": "other.test", "tls": {"certificateRefs": [{"name": "other-cert"}]},
+                }]},
+            })
         items = resources.get(parsed.path)
         if items is None:
             self.send_error(404)
@@ -174,6 +193,37 @@ def tls_request_fails(port):
         raise AssertionError(f"TLS listener without Secret served HTTP {status}, secure={secure}")
 
 
+def expired_certificate(root, key):
+    # Use a real past validity interval. Newer OpenSSL rejects negative lifetimes.
+    (root / "index.txt").touch()
+    (root / "serial").write_text("01\n")
+    (root / "ca.cnf").write_text("""[ca]
+default_ca = test
+[test]
+database = index.txt
+serial = serial
+new_certs_dir = .
+default_md = sha256
+policy = subject
+x509_extensions = extensions
+[subject]
+commonName = supplied
+[extensions]
+subjectAltName = DNS:other.test
+""")
+    subprocess.run(["openssl", "req", "-new", "-key", key, "-subj", "/CN=other.test",
+                    "-out", "other.csr"], cwd=root, check=True)
+    cert = subprocess.check_output([
+        "openssl", "ca", "-config", "ca.cnf", "-batch", "-selfsign", "-keyfile", key,
+        "-in", "other.csr", "-notext", "-startdate", "200101000000Z", "-enddate", "200102000000Z",
+    ], cwd=root)
+    # A missing or malformed certificate would also set InvalidCertificateRef.
+    dates = subprocess.check_output(["openssl", "x509", "-noout", "-dates"], input=cert)
+    start, end = [ssl.cert_time_to_seconds(line.split("=", 1)[1]) for line in dates.decode().splitlines()]
+    assert start < end < time.time(), dates
+    return cert
+
+
 def main(proxy_binary, controller_binary):
     proxy_binary = str(Path(proxy_binary).resolve())
     controller_binary = str(Path(controller_binary).resolve())
@@ -183,6 +233,12 @@ def main(proxy_binary, controller_binary):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-keyout", key, "-out", cert], check=True, capture_output=True)
         gateway_cert, gateway_key = root / "gateway.crt", root / "gateway.key"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=app.test", "-addext", "subjectAltName=DNS:app.test", "-keyout", gateway_key, "-out", gateway_cert], check=True, capture_output=True)
+        # Same HTTPS bind, separate Gateway with an expired leaf on cold start.
+        other_cert, other_key = root / "other.crt", root / "other.key"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=other.test", "-addext", "subjectAltName=DNS:other.test",
+                        "-keyout", other_key, "-out", other_cert], check=True, capture_output=True)
+        expired = expired_certificate(root, other_key)
         token = root / "token"
         token.write_text("integration-token\n")
         origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
@@ -199,6 +255,7 @@ def main(proxy_binary, controller_binary):
         api.secure_port = secure
         api.origin_port = origin.server_port
         api.gateway_cert = (gateway_cert.read_bytes(), gateway_key.read_bytes())
+        api.other_cert = (expired, other_key.read_bytes())
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
         api.socket = tls.wrap_socket(api.socket, server_side=True)
@@ -224,6 +281,9 @@ def main(proxy_binary, controller_binary):
                 time.sleep(0.1)
             assert status == 200, f"controller failed to apply route; status={status}"
             assert Kubernetes.auth_ok, "controller did not use bearer identity"
+            conditions = {c["type"]: c for c in Kubernetes.other_status["listeners"][0]["conditions"]}
+            assert conditions["ResolvedRefs"]["reason"] == "InvalidCertificateRef", conditions
+            assert conditions["Programmed"]["status"] == "False", conditions
             assert Kubernetes.secret_fetched, "controller did not fetch referenced TLS Secret"
             secure_connection = http.client.HTTPSConnection("127.0.0.1", secure, timeout=2, context=ssl._create_unverified_context())
             secure_connection.request("GET", "/api/v1", headers={"Host": "app.test"})
@@ -309,6 +369,7 @@ def main(proxy_binary, controller_binary):
             active_listeners = json.loads(subprocess.run([proxy_binary, "status", "--socket", control], capture_output=True, text=True, check=True, timeout=5).stdout)["listeners"]
             assert any(listener["h2c"] for listener in active_listeners), active_listeners
 
+            assert Kubernetes.other_watched, "rejected Secret must remain under watch"
             Kubernetes.secret_missing = True
             change_deadline = time.monotonic() + 10
             while active_generation(proxy_binary, control) < 5 and time.monotonic() < change_deadline:
@@ -371,6 +432,42 @@ def main(proxy_binary, controller_binary):
             response.read()
             connection.close()
             tls_request_fails(secure)
+
+            # Renewing the rejected Secret must restore SNI without a controller restart.
+            Kubernetes.gateway_present = True
+            Kubernetes.route_present = True
+            deadline = time.monotonic() + 10
+            while active_generation(proxy_binary, control) < 3 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert active_generation(proxy_binary, control) == 3
+            api.other_cert = (other_cert.read_bytes(), other_key.read_bytes())
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                conditions = {c["type"]: c for c in Kubernetes.other_status["listeners"][0]["conditions"]}
+                if conditions["Programmed"]["status"] == "True":
+                    break
+                time.sleep(0.1)
+            assert conditions["Programmed"]["status"] == "True", conditions
+            context = ssl.create_default_context(cafile=str(other_cert))
+            with socket.create_connection(("127.0.0.1", secure), timeout=2) as sock:
+                with context.wrap_socket(sock, server_hostname="other.test") as tls_sock:
+                    assert tls_sock.getpeercert()
+
+            # A mismatched replacement must remove only that binding on a live proxy.
+            api.other_cert = (other_cert.read_bytes(), gateway_key.read_bytes())
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                conditions = {c["type"]: c for c in Kubernetes.other_status["listeners"][0]["conditions"]}
+                if conditions["Programmed"]["status"] == "False":
+                    break
+                time.sleep(0.1)
+            assert conditions["Programmed"]["status"] == "False", conditions
+            assert active_generation(proxy_binary, control) == 5
+            secure_connection = http.client.HTTPSConnection("127.0.0.1", secure, timeout=2, context=ssl._create_unverified_context())
+            secure_connection.request("GET", "/api/v1", headers={"Host": "app.test"})
+            response = secure_connection.getresponse()
+            assert (response.status, response.read()) == (200, b"controller-origin")
+            secure_connection.close()
         finally:
             controller.terminate()
             controller.wait(timeout=5)

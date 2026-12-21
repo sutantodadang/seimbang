@@ -145,6 +145,9 @@ pub fn reconcileOnce(
     const namespace_rv = try listAll(arena, client, "/api/v1/namespaces", &parsed_lists, &namespaces, &list_bytes);
     const grant_rv = try listAll(arena, client, "/apis/gateway.networking.k8s.io/v1beta1/referencegrants", &parsed_lists, &grants, &list_bytes);
     try appendGatewaySecrets(arena, client, gateways.items, grants.items, &parsed_lists, &secrets, &secret_watches, &list_bytes);
+    // Keep the Secret watches, even for rejected pairs. Recheck validity before
+    // snapshot hashing so expiry and replacement work without a proxy restart.
+    try filterGatewaySecrets(gpa, io, &secrets);
     const class = findNamedClass(classes.items, options.gateway_class) orelse return error.GatewayClassNotFound;
     const current = try controlRequest(gpa, io, options.proxy_socket, "status\n", null);
     defer gpa.free(current);
@@ -390,6 +393,38 @@ fn controllerReferenceAllowed(
         }
     }
     return false;
+}
+
+fn filterGatewaySecrets(allocator: std.mem.Allocator, io: std.Io, secrets: *std.ArrayList(std.json.Value)) !void {
+    var count: usize = 0;
+    for (secrets.items) |secret| {
+        if (!std.mem.eql(u8, stringField(secret, "type", ""), "kubernetes.io/tls")) continue;
+        const data = objectField(secret, "data") orelse continue;
+        validateSecretPair(allocator, io, data) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                const meta = objectField(secret, "metadata") orelse .null;
+                std.log.warn("Skipping TLS Secret {s}/{s}: {s}", .{
+                    stringField(meta, "namespace", "default"), stringField(meta, "name", ""), @errorName(err),
+                });
+                continue;
+            },
+        };
+        secrets.items[count] = secret;
+        count += 1;
+    }
+    secrets.shrinkRetainingCapacity(count);
+}
+
+fn validateSecretPair(allocator: std.mem.Allocator, io: std.Io, data: std.json.Value) !void {
+    const cert = try translate.decodeBase64(allocator, stringField(data, "tls.crt", ""));
+    defer allocator.free(cert);
+    const key = try translate.decodeBase64(allocator, stringField(data, "tls.key", ""));
+    defer {
+        std.crypto.secureZero(u8, key);
+        allocator.free(key);
+    }
+    try tls.validatePemPair(allocator, io, cert, key);
 }
 
 fn secretAlreadyLoaded(secrets: []const std.json.Value, namespace: []const u8, name: []const u8) bool {
