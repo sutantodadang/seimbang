@@ -193,6 +193,37 @@ def tls_request_fails(port):
         raise AssertionError(f"TLS listener without Secret served HTTP {status}, secure={secure}")
 
 
+def expired_certificate(root, key):
+    # Use a real past validity interval. Newer OpenSSL rejects negative lifetimes.
+    (root / "index.txt").touch()
+    (root / "serial").write_text("01\n")
+    (root / "ca.cnf").write_text("""[ca]
+default_ca = test
+[test]
+database = index.txt
+serial = serial
+new_certs_dir = .
+default_md = sha256
+policy = subject
+x509_extensions = extensions
+[subject]
+commonName = supplied
+[extensions]
+subjectAltName = DNS:other.test
+""")
+    subprocess.run(["openssl", "req", "-new", "-key", key, "-subj", "/CN=other.test",
+                    "-out", "other.csr"], cwd=root, check=True)
+    cert = subprocess.check_output([
+        "openssl", "ca", "-config", "ca.cnf", "-batch", "-selfsign", "-keyfile", key,
+        "-in", "other.csr", "-notext", "-startdate", "200101000000Z", "-enddate", "200102000000Z",
+    ], cwd=root)
+    # A missing or malformed certificate would also set InvalidCertificateRef.
+    dates = subprocess.check_output(["openssl", "x509", "-noout", "-dates"], input=cert)
+    start, end = [ssl.cert_time_to_seconds(line.split("=", 1)[1]) for line in dates.decode().splitlines()]
+    assert start < end < time.time(), dates
+    return cert
+
+
 def main(proxy_binary, controller_binary):
     proxy_binary = str(Path(proxy_binary).resolve())
     controller_binary = str(Path(controller_binary).resolve())
@@ -207,7 +238,7 @@ def main(proxy_binary, controller_binary):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                         "-subj", "/CN=other.test", "-addext", "subjectAltName=DNS:other.test",
                         "-keyout", other_key, "-out", other_cert], check=True, capture_output=True)
-        expired = subprocess.check_output(["openssl", "x509", "-in", other_cert, "-signkey", other_key, "-days", "-1"])
+        expired = expired_certificate(root, other_key)
         token = root / "token"
         token.write_text("integration-token\n")
         origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)

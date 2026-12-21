@@ -185,22 +185,23 @@ with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
             pinned.sendall(outgoing.read())
             response = b""
             while True:
-                pending = outgoing.read()
-                if pending:
-                    pinned.sendall(pending)
+                # Drain buffered plaintext before asking the socket for more records.
                 try:
-                    data = pinned.recv(4096)
-                except socket.timeout:
-                    break
-                if not data:
-                    break
-                incoming.write(data)
-                try:
-                    response += old_ssl.read(4096)
+                    chunk = old_ssl.read(32)  # Exercise multiple reads per TLS record.
                 except ssl.SSLWantReadError:
-                    pass
+                    pending = outgoing.read()
+                    if pending:
+                        pinned.sendall(pending)
+                    data = pinned.recv(4096)
+                    if not data:
+                        break
+                    incoming.write(data)
+                    continue
                 except ssl.SSLZeroReturnError:
                     break
+                if not chunk:
+                    break
+                response += chunk
             assert b" 200 " in response and response.endswith(b"https"), response
         assert exchange(public, "localhost", ssl.TLSVersion.TLSv1_3, first["cert_file"])[0] == peer_fingerprint(first["cert_file"])
 
