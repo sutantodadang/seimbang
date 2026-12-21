@@ -2,12 +2,12 @@ nameOverride: ""
 fullnameOverride: ""
 image:
   repository: ghcr.io/sutantodadang/seimbang
-  tag: "v0.1.3"
+  tag: "v0.1.7"
   digest: ""
   pullPolicy: IfNotPresent
 controllerImage:
   repository: ghcr.io/sutantodadang/seimbang-controller
-  tag: "v0.1.3"
+  tag: "v0.1.7"
   digest: ""
   pullPolicy: IfNotPresent
 replicaCount: 1
