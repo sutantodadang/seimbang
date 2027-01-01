@@ -82,6 +82,7 @@ const GatewayStatusPatch = struct {
 };
 const RouteKindAssessment = struct { kinds: []const SupportedKind, has_http: bool, has_grpc: bool, valid: bool };
 const ListenerRefsAssessment = struct { ok: bool, reason: []const u8 };
+const CompiledSnapshot = struct { conflicts: []const translate.Conflict = &.{} };
 
 pub fn run(init: std.process.Init, options: Options) !void {
     const gpa = init.gpa;
@@ -180,12 +181,18 @@ pub fn reconcileOnce(
     };
     defer std.crypto.secureZero(u8, config_bytes);
     if (config_bytes.len > 1 << 20) return error.ProxySnapshotTooLarge;
+    const compiled = try std.json.parseFromSliceLeaky(CompiledSnapshot, arena, config_bytes, .{ .ignore_unknown_fields = true });
+    for (compiled.conflicts) |conflict| {
+        std.log.warn("Gateway API route conflict: {s} {s}/{s} is shadowed by older {s} {s}/{s}", .{
+            conflict.route_kind, conflict.namespace, conflict.name, conflict.winner_kind, conflict.winner_namespace, conflict.winner_name,
+        });
+    }
     var snapshot_hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(config_bytes, &snapshot_hash, .{});
     if (last_snapshot.*) |previous| {
         if (status.value.ready and std.mem.eql(u8, &previous, &snapshot_hash)) {
-            try updateRouteStatuses(arena, io, client, routes.items, "HTTPRoute", "httproutes", options.gateway_class, gateways.items, services.items, grants.items, namespaces.items);
-            try updateRouteStatuses(arena, io, client, grpc_routes.items, "GRPCRoute", "grpcroutes", options.gateway_class, gateways.items, services.items, grants.items, namespaces.items);
+            try updateRouteStatuses(arena, io, client, routes.items, "HTTPRoute", "httproutes", options.gateway_class, gateways.items, services.items, grants.items, namespaces.items, compiled.conflicts);
+            try updateRouteStatuses(arena, io, client, grpc_routes.items, "GRPCRoute", "grpcroutes", options.gateway_class, gateways.items, services.items, grants.items, namespaces.items, compiled.conflicts);
             try updateGatewayClassStatuses(arena, io, client, classes.items);
             try updateGatewayStatuses(arena, io, client, gateways.items, options.gateway_class, routes.items, grpc_routes.items, services.items, grants.items, namespaces.items, secrets.items, options.gateway_addresses);
             return watchChanges(gpa, client, &.{
@@ -229,8 +236,8 @@ pub fn reconcileOnce(
     }
     std.log.info("applied Gateway API generation {d} ({d} routes)", .{ generation, candidate.routes.len });
     last_snapshot.* = snapshot_hash;
-    try updateRouteStatuses(arena, io, client, routes.items, "HTTPRoute", "httproutes", options.gateway_class, gateways.items, services.items, grants.items, namespaces.items);
-    try updateRouteStatuses(arena, io, client, grpc_routes.items, "GRPCRoute", "grpcroutes", options.gateway_class, gateways.items, services.items, grants.items, namespaces.items);
+    try updateRouteStatuses(arena, io, client, routes.items, "HTTPRoute", "httproutes", options.gateway_class, gateways.items, services.items, grants.items, namespaces.items, compiled.conflicts);
+    try updateRouteStatuses(arena, io, client, grpc_routes.items, "GRPCRoute", "grpcroutes", options.gateway_class, gateways.items, services.items, grants.items, namespaces.items, compiled.conflicts);
     try updateGatewayClassStatuses(arena, io, client, classes.items);
     try updateGatewayStatuses(arena, io, client, gateways.items, options.gateway_class, routes.items, grpc_routes.items, services.items, grants.items, namespaces.items, secrets.items, options.gateway_addresses);
     return watchChanges(gpa, client, &.{
@@ -567,6 +574,7 @@ fn updateRouteStatuses(
     services: []const std.json.Value,
     grants: []const std.json.Value,
     namespaces: []const std.json.Value,
+    conflicts: []const translate.Conflict,
 ) !void {
     for (routes) |route| {
         const metadata = objectField(route, "metadata") orelse continue;
@@ -584,7 +592,7 @@ fn updateRouteStatuses(
 
         var current = route;
         for (0..2) |attempt| {
-            const patch_body = try makeStatusPatch(allocator, io, current, route_kind, gateway_class, gateways, services, grants, namespaces);
+            const patch_body = try makeStatusPatch(allocator, io, current, route_kind, gateway_class, gateways, services, grants, namespaces, conflicts);
             if (patch_body == null) break;
             defer allocator.free(patch_body.?);
             const response = client.patch(status_path, patch_body.?) catch |err| {
@@ -1039,6 +1047,7 @@ fn makeStatusPatch(
     services: []const std.json.Value,
     grants: []const std.json.Value,
     namespaces: []const std.json.Value,
+    conflicts: []const translate.Conflict,
 ) !?[]u8 {
     const metadata = objectField(route, "metadata") orelse return null;
     const resource_version = stringField(metadata, "resourceVersion", "");
@@ -1048,6 +1057,7 @@ fn makeStatusPatch(
     const current_status = objectField(route, "status") orelse .null;
     const current_parents = objectField(current_status, "parents") orelse std.json.Value{ .array = .init(allocator) };
     const route_namespace = stringField(metadata, "namespace", "default");
+    const conflict = findRouteConflict(conflicts, route_kind, route_namespace, stringField(metadata, "name", ""));
 
     var parents: std.json.Array = .init(allocator);
     defer parents.deinit();
@@ -1060,12 +1070,16 @@ fn makeStatusPatch(
         const assessment = translate.assessParent(route, parent_ref, gateway_class, gateways, services, grants, namespaces, route_kind);
         const accepted_status = if (assessment.accepted) "True" else "False";
         const resolved_status = if (assessment.resolved_refs) "True" else "False";
-        const programmed = assessment.accepted and assessment.resolved_refs;
+        const programmed = assessment.accepted and assessment.resolved_refs and conflict == null;
         const programmed_status = if (programmed) "True" else "False";
         const accepted_time = try transitionTime(allocator, io, previous, "Accepted", accepted_status, assessment.accepted_reason);
         const resolved_time = try transitionTime(allocator, io, previous, "ResolvedRefs", resolved_status, assessment.resolved_refs_reason);
-        const programmed_reason = if (programmed) "Programmed" else if (!assessment.accepted) assessment.accepted_reason else assessment.resolved_refs_reason;
+        const programmed_reason = if (programmed) "Programmed" else if (!assessment.accepted) assessment.accepted_reason else if (!assessment.resolved_refs) assessment.resolved_refs_reason else "RouteConflict";
         const programmed_time = try transitionTime(allocator, io, previous, "Programmed", programmed_status, programmed_reason);
+        const conflict_message = if (conflict) |winner|
+            try std.fmt.allocPrint(allocator, "Route match is shadowed by older {s} {s}/{s}; older route takes precedence.", .{ winner.winner_kind, winner.winner_namespace, winner.winner_name })
+        else
+            "";
         const conditions = [_]RouteCondition{
             .{
                 .type = "Accepted",
@@ -1089,7 +1103,7 @@ fn makeStatusPatch(
                 .observedGeneration = generation,
                 .lastTransitionTime = programmed_time,
                 .reason = programmed_reason,
-                .message = if (programmed) "Route configuration was acknowledged by the local proxy." else "Route was not programmed because it is unattached or has unresolved references.",
+                .message = if (programmed) "Route configuration was acknowledged by the local proxy." else if (conflict != null) conflict_message else "Route was not programmed because it is unattached or has unresolved references.",
             },
         };
         const parent_status = ParentStatus{
@@ -1112,6 +1126,15 @@ fn makeStatusPatch(
         .metadata = .{ .resourceVersion = resource_version },
         .status = .{ .parents = parents.items },
     }, .{});
+}
+
+fn findRouteConflict(conflicts: []const translate.Conflict, route_kind: []const u8, namespace: []const u8, name: []const u8) ?translate.Conflict {
+    for (conflicts) |conflict| {
+        if (std.mem.eql(u8, conflict.route_kind, route_kind) and
+            std.mem.eql(u8, conflict.namespace, namespace) and
+            std.mem.eql(u8, conflict.name, name)) return conflict;
+    }
+    return null;
 }
 
 fn findPreviousParent(current_parents: std.json.Value, parent_ref: std.json.Value, route_namespace: []const u8) ?std.json.Value {
@@ -1159,6 +1182,37 @@ test "Kubernetes continuation query values are escaped" {
     const escaped = try percentEncode(std.testing.allocator, "a+/=");
     defer std.testing.allocator.free(escaped);
     try std.testing.expectEqualStrings("a%2B%2F%3D", escaped);
+}
+
+test "shadowed duplicate route reports Programmed false with RouteConflict" {
+    const allocator = std.testing.allocator;
+    const route_json = try std.json.parseFromSlice(std.json.Value, allocator, "{\"metadata\":{\"resourceVersion\":\"1\",\"generation\":1,\"name\":\"newer\",\"namespace\":\"apps\"},\"spec\":{\"parentRefs\":[{\"name\":\"public\",\"namespace\":\"edge\",\"sectionName\":\"http\"}],\"rules\":[{\"backendRefs\":[{\"name\":\"api\",\"port\":8080}]}]}}", .{});
+    defer route_json.deinit();
+    const gateway_json = try std.json.parseFromSlice(std.json.Value, allocator, "{\"metadata\":{\"namespace\":\"edge\",\"name\":\"public\"},\"spec\":{\"gatewayClassName\":\"seimbang\",\"listeners\":[{\"name\":\"http\",\"port\":80,\"protocol\":\"HTTP\",\"allowedRoutes\":{\"namespaces\":{\"from\":\"All\"}}}]}}", .{});
+    defer gateway_json.deinit();
+    const service_json = try std.json.parseFromSlice(std.json.Value, allocator, "{\"metadata\":{\"namespace\":\"apps\",\"name\":\"api\"},\"spec\":{\"ports\":[{\"port\":8080}]}}", .{});
+    defer service_json.deinit();
+    const gateways = [_]std.json.Value{gateway_json.value};
+    const services = [_]std.json.Value{service_json.value};
+    const conflicts = [_]translate.Conflict{.{
+        .route_kind = "HTTPRoute",
+        .namespace = "apps",
+        .name = "newer",
+        .winner_kind = "HTTPRoute",
+        .winner_namespace = "apps",
+        .winner_name = "older",
+    }};
+    var status_arena = std.heap.ArenaAllocator.init(allocator);
+    defer status_arena.deinit();
+    const patch = (try makeStatusPatch(status_arena.allocator(), std.testing.io, route_json.value, "HTTPRoute", "seimbang", &gateways, &services, &.{}, &.{}, &conflicts)) orelse return error.ExpectedStatusPatch;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, patch, .{});
+    defer parsed.deinit();
+    const conditions = parsed.value.object.get("status").?.object.get("parents").?.array.items[0].object.get("conditions").?.array.items;
+    try std.testing.expectEqualStrings("True", conditions[0].object.get("status").?.string);
+    try std.testing.expectEqualStrings("True", conditions[1].object.get("status").?.string);
+    try std.testing.expectEqualStrings("False", conditions[2].object.get("status").?.string);
+    try std.testing.expectEqualStrings("RouteConflict", conditions[2].object.get("reason").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, conditions[2].object.get("message").?.string, "apps/older") != null);
 }
 
 test "Gateway status publishes requested addresses" {

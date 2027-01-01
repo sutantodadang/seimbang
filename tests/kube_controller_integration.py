@@ -36,6 +36,7 @@ class Kubernetes(http.server.BaseHTTPRequestHandler):
     secret_fetched = False
     secret_missing = False
     route_status = None
+    other_route_status = None
     gateway_status = None
     other_status = None
     other_watched = False
@@ -43,6 +44,7 @@ class Kubernetes(http.server.BaseHTTPRequestHandler):
     status_patch_count = 0
     namespace_allowed = True
     route_present = True
+    other_route_present = False
     gateway_present = True
 
     def do_PATCH(self):
@@ -57,6 +59,10 @@ class Kubernetes(http.server.BaseHTTPRequestHandler):
             Kubernetes.route_status = patch["status"]
             Kubernetes.status_patch_count += 1
             status = Kubernetes.route_status
+        elif parsed.path == "/apis/gateway.networking.k8s.io/v1/namespaces/apps/httproutes/other/status":
+            Kubernetes.other_route_status = patch["status"]
+            Kubernetes.status_patch_count += 1
+            status = Kubernetes.other_route_status
         elif parsed.path == "/apis/gateway.networking.k8s.io/v1/gatewayclasses/seimbang/status":
             Kubernetes.gateway_class_status = patch["status"]
             status = Kubernetes.gateway_class_status
@@ -122,7 +128,7 @@ class Kubernetes(http.server.BaseHTTPRequestHandler):
         resources = {
             "/apis/gateway.networking.k8s.io/v1/gatewayclasses": [{"metadata": {"name": "seimbang", "resourceVersion": "1", "generation": 1}, "spec": {"controllerName": "seimbang.io/gateway-controller"}, "status": Kubernetes.gateway_class_status or {}}],
             "/apis/gateway.networking.k8s.io/v1/gateways": ([{"metadata": {"namespace": "edge", "name": "public", "resourceVersion": "1", "generation": 1}, "status": Kubernetes.gateway_status or {}, "spec": {"gatewayClassName": "seimbang", "listeners": [{"name": "web", "port": self.server.public_port, "protocol": "HTTP", "hostname": "app.test", "allowedRoutes": {"namespaces": {"from": "Selector", "selector": {"matchLabels": {"routing": "public"}, "matchExpressions": [{"key": "region", "operator": "In", "values": ["east", "west"]}]}}}}, {"name": "secure", "port": self.server.secure_port, "protocol": "HTTPS", "hostname": "app.test", "allowedRoutes": {"namespaces": {"from": "Selector", "selector": {"matchLabels": {"routing": "public"}, "matchExpressions": [{"key": "region", "operator": "In", "values": ["east", "west"]}]}}}, "tls": {"mode": "Terminate", "certificateRefs": [{"name": "web-cert"}]}}]}}] if Kubernetes.gateway_present else []),
-            "/apis/gateway.networking.k8s.io/v1/httproutes": ([{"metadata": {"namespace": "apps", "name": "app", "resourceVersion": "1", "generation": 1}, "status": Kubernetes.route_status or {}, "spec": {"parentRefs": [{"namespace": "edge", "name": "public", "sectionName": "web"}, {"namespace": "edge", "name": "public", "sectionName": "secure"}], "hostnames": ["app.test"], "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/api"}}], "backendRefs": [{"name": "api", "port": 8080}]}]}}] if Kubernetes.route_present else []),
+            "/apis/gateway.networking.k8s.io/v1/httproutes": (([{"metadata": {"namespace": "apps", "name": "app", "resourceVersion": "1", "generation": 1}, "status": Kubernetes.route_status or {}, "spec": {"parentRefs": [{"namespace": "edge", "name": "public", "sectionName": "web"}, {"namespace": "edge", "name": "public", "sectionName": "secure"}], "hostnames": ["app.test"], "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/api"}}], "backendRefs": [{"name": "api", "port": 8080}]}]}}] if Kubernetes.route_present else []) + ([{"metadata": {"namespace": "apps", "name": "other", "resourceVersion": "1", "generation": 1}, "status": Kubernetes.other_route_status or {}, "spec": {"parentRefs": [{"namespace": "edge", "name": "public", "sectionName": "web"}], "hostnames": ["app.test"], "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/other"}}], "backendRefs": [{"name": "api", "port": 8080}]}]}}] if Kubernetes.other_route_present else [])),
             "/apis/gateway.networking.k8s.io/v1/grpcroutes": [],
             "/api/v1/services": [{"metadata": {"namespace": "apps", "name": "api"}, "spec": {"ports": [{"port": 8080, "targetPort": self.server.origin_port}]}}],
             "/api/v1/namespaces": [{"metadata": {"name": "apps", "labels": {"routing": "public" if Kubernetes.namespace_allowed else "private", "region": "east"}}}, {"metadata": {"name": "edge", "labels": {"routing": "gateway"}}}],
@@ -388,11 +394,53 @@ def main(proxy_binary, controller_binary):
             assert (secure_response.status, secure_response.read()) == (200, b"controller-origin")
             secure_connection.close()
 
+            probe_statuses = []
+            probe_stop = threading.Event()
+
+            def probe_unchanged_route():
+                while not probe_stop.is_set():
+                    try:
+                        connection = http.client.HTTPConnection("127.0.0.1", public, timeout=2)
+                        connection.request("GET", "/api/v1", headers={"Host": "app.test"})
+                        response = connection.getresponse()
+                        probe_statuses.append(response.status)
+                        response.read()
+                        connection.close()
+                    except (OSError, http.client.HTTPException) as error:
+                        probe_statuses.append(str(error))
+                    time.sleep(0.01)
+
+            probe_thread = threading.Thread(target=probe_unchanged_route, daemon=True)
+            probe_thread.start()
+            try:
+                Kubernetes.other_route_present = True
+                change_deadline = time.monotonic() + 10
+                while active_generation(proxy_binary, control) < 7 and time.monotonic() < change_deadline:
+                    time.sleep(0.1)
+                assert active_generation(proxy_binary, control) == 7, "unrelated HTTPRoute addition was not reconciled"
+                usage_deadline = time.monotonic() + 0.5
+                while time.monotonic() < usage_deadline:
+                    connection = http.client.HTTPConnection("127.0.0.1", public, timeout=2)
+                    connection.request("GET", "/api/v1", headers={"Host": "app.test"})
+                    response = connection.getresponse()
+                    assert (response.status, response.read()) == (200, b"controller-origin")
+                    connection.close()
+                    time.sleep(0.02)
+                Kubernetes.other_route_present = False
+                change_deadline = time.monotonic() + 10
+                while active_generation(proxy_binary, control) < 8 and time.monotonic() < change_deadline:
+                    time.sleep(0.1)
+                assert active_generation(proxy_binary, control) == 8, "unrelated HTTPRoute removal was not reconciled"
+            finally:
+                probe_stop.set()
+                probe_thread.join(timeout=2)
+            assert probe_statuses and all(status == 200 for status in probe_statuses), probe_statuses[:20]
+
             Kubernetes.route_present = False
             change_deadline = time.monotonic() + 10
-            while active_generation(proxy_binary, control) < 7 and time.monotonic() < change_deadline:
+            while active_generation(proxy_binary, control) < 9 and time.monotonic() < change_deadline:
                 time.sleep(0.1)
-            assert active_generation(proxy_binary, control) == 7, "route deletion was not reconciled"
+            assert active_generation(proxy_binary, control) == 9, "route deletion was not reconciled"
             connection = http.client.HTTPConnection("127.0.0.1", public, timeout=2)
             connection.request("GET", "/api/v1", headers={"Host": "app.test"})
             response = connection.getresponse()
@@ -402,9 +450,9 @@ def main(proxy_binary, controller_binary):
 
             Kubernetes.gateway_present = False
             change_deadline = time.monotonic() + 10
-            while active_generation(proxy_binary, control) < 8 and time.monotonic() < change_deadline:
+            while active_generation(proxy_binary, control) < 10 and time.monotonic() < change_deadline:
                 time.sleep(0.1)
-            assert active_generation(proxy_binary, control) == 8, "final Gateway deletion did not preserve proxy listeners"
+            assert active_generation(proxy_binary, control) == 10, "final Gateway deletion did not preserve proxy listeners"
             connection = http.client.HTTPConnection("127.0.0.1", public, timeout=2)
             connection.request("GET", "/api/v1", headers={"Host": "app.test"})
             response = connection.getresponse()

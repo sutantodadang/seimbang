@@ -15,6 +15,12 @@ pub fn eligible(status: EndpointStatus) bool {
     return status.configured_ready and status.locally_healthy;
 }
 
+fn sameHealth(left: config.Health, right: config.Health) bool {
+    return left.interval_ms == right.interval_ms and
+        std.mem.eql(u8, left.path, right.path) and
+        std.mem.eql(u8, left.grpc_service, right.grpc_service);
+}
+
 /// One bounded HTTP health check. Returns true for a 2xx/3xx response.
 pub fn probeHttp(
     allocator: std.mem.Allocator,
@@ -102,6 +108,36 @@ pub const Registry = struct {
         self.failed_until_ns[self.index(group, endpoint)].store(0, .monotonic);
     }
 
+    /// Reloads keep readiness and cooldown for unchanged endpoints of matching groups.
+    pub fn inherit(self: *Registry, previous: *const Registry, previous_groups: []const config.BackendGroup, groups: []const config.BackendGroup) void {
+        for (groups, 0..) |group, group_index| {
+            var previous_group_index: ?usize = null;
+            for (previous_groups, 0..) |candidate, previous_index| {
+                if (std.mem.eql(u8, candidate.name, group.name)) {
+                    previous_group_index = previous_index;
+                    break;
+                }
+            }
+            const old_group_index = previous_group_index orelse continue;
+            const previous_group = previous_groups[old_group_index];
+            if (!sameHealth(previous_group.health, group.health)) continue;
+            for (group.endpoints, 0..) |endpoint, endpoint_index| {
+                for (previous_group.endpoints, 0..) |previous_endpoint, previous_endpoint_index| {
+                    if (previous_endpoint.port != endpoint.port or !std.mem.eql(u8, previous_endpoint.host, endpoint.host)) continue;
+                    self.configured[self.index(group_index, endpoint_index)].store(
+                        previous.configured[previous.index(old_group_index, previous_endpoint_index)].load(.monotonic),
+                        .monotonic,
+                    );
+                    self.failed_until_ns[self.index(group_index, endpoint_index)].store(
+                        previous.failed_until_ns[previous.index(old_group_index, previous_endpoint_index)].load(.monotonic),
+                        .monotonic,
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
     pub fn eligibleCount(self: *const Registry, group: usize) usize {
         var count: usize = 0;
         for (self.offsets[group]..self.offsets[group + 1], 0..) |_, i| {
@@ -131,4 +167,30 @@ test "configured readiness overrides local health" {
     try std.testing.expect(!eligible(.{ .configured_ready = false, .locally_healthy = true }));
     try std.testing.expect(!eligible(.{ .configured_ready = true, .locally_healthy = false }));
     try std.testing.expect(eligible(.{ .configured_ready = true, .locally_healthy = true }));
+}
+
+test "registry carries unchanged endpoint eligibility across a reload" {
+    const previous_groups = [_]config.BackendGroup{
+        .{ .name = "old", .endpoints = &.{.{ .host = "127.0.0.1", .port = 1 }}, .health = .{ .path = "/", .interval_ms = 100 } },
+        .{ .name = "origin", .endpoints = &.{ .{ .host = "127.0.0.1", .port = 2 }, .{ .host = "127.0.0.1", .port = 3 } }, .health = .{ .path = "/healthz", .interval_ms = 100 } },
+    };
+    var previous = try Registry.init(std.testing.allocator, &previous_groups);
+    defer previous.deinit(std.testing.allocator);
+    previous.setConfigured(1, 0, true);
+    previous.tick(1000);
+    previous.markFailure(1, 0, 1000);
+    previous.setConfigured(1, 1, true);
+
+    const groups = [_]config.BackendGroup{
+        .{ .name = "origin", .endpoints = &.{ .{ .host = "127.0.0.1", .port = 3 }, .{ .host = "127.0.0.1", .port = 2 } }, .health = .{ .path = "/healthz", .interval_ms = 100 } },
+    };
+    var current = try Registry.init(std.testing.allocator, &groups);
+    defer current.deinit(std.testing.allocator);
+    current.inherit(&previous, &previous_groups, &groups);
+    current.tick(1000);
+
+    try std.testing.expect(current.eligibleEndpoint(0, 0));
+    try std.testing.expect(!current.eligibleEndpoint(0, 1));
+    current.tick(1000 + passive_cooldown_ns);
+    try std.testing.expect(current.eligibleEndpoint(0, 1));
 }

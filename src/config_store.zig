@@ -149,6 +149,7 @@ pub const Store = struct {
         }
 
         const previous = self.active;
+        candidate.registry.inherit(&previous.registry, previous.config.groups, candidate.config.groups);
         previous.retired.store(true, .release);
         if (previous.refs.fetchSub(1, .acq_rel) != 1) {
             self.retired.append(self.allocator, previous) catch {
