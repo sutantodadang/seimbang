@@ -141,7 +141,7 @@ const Harness = struct {
     }
 };
 
-const Mode = enum { fixed, chunked_echo, sse, websocket, websocket_mismatch, hang, close, header_echo };
+const Mode = enum { fixed, fixed_then_close, chunked_echo, sse, websocket, websocket_mismatch, hang, close, header_echo };
 
 const Origin = struct {
     server: net.Server,
@@ -216,6 +216,12 @@ const Origin = struct {
                     var head: [128]u8 = undefined;
                     const h = std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ self.label.len, self.label }) catch return;
                     conn.writeAll(&.{h}, timeout) catch return;
+                },
+                .fixed_then_close => {
+                    var head: [128]u8 = undefined;
+                    const h = std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ self.label.len, self.label }) catch return;
+                    conn.writeAll(&.{h}, timeout) catch return;
+                    return;
                 },
                 .header_echo => {
                     const set = requestHeader(req.headers, "x-set") orelse "";
@@ -608,6 +614,34 @@ test "http1 pool reuse" {
     }
     try std.testing.expectEqual(@as(usize, 2), count);
     try std.testing.expectEqual(@as(u32, 1), origin.connections.load(.monotonic));
+}
+
+test "stale pooled upstream connection retries without marking the endpoint failed" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const origin = try Origin.start(.fixed_then_close);
+    defer origin.stop();
+    const port = try freePort();
+    const control_port = try freePort();
+    const admin_port = try freePort();
+    var buf: [4096]u8 = undefined;
+    const cfg = try configText(&buf, port, admin_port, control_port, &.{origin.port}, 3000, 8, 1);
+    var harness = try Harness.start(cfg, port, admin_port, control_port);
+    defer harness.stop();
+
+    const first = try request(port, "GET /a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer allocator.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "200 OK") != null);
+    // The origin closed its keep-alive socket after responding; let the close land before reuse.
+    Io.sleep(io, Io.Duration.fromMilliseconds(100), .awake) catch {};
+
+    const second = try request(port, "GET /b HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer allocator.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "200 OK") != null);
+    try std.testing.expect(std.mem.endsWith(u8, second, "origin-a"));
+
+    const third = try request(port, "GET /c HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer allocator.free(third);
+    try std.testing.expect(std.mem.indexOf(u8, third, "200 OK") != null);
 }
 
 test "active health probe gates an unavailable endpoint" {

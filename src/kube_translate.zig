@@ -24,11 +24,22 @@ const Group = struct { name: []const u8, protocol: []const u8 = "http1", endpoin
 const Control = struct { socket: []const u8 };
 const Admin = struct { address: []const u8 };
 const Probe = struct { address: []const u8 };
+/// A route whose equal match lost to an older route during translation.
+pub const Conflict = struct {
+    route_kind: []const u8,
+    namespace: []const u8,
+    name: []const u8,
+    winner_kind: []const u8,
+    winner_namespace: []const u8,
+    winner_name: []const u8,
+};
+const RouteSource = struct { kind: []const u8, namespace: []const u8, name: []const u8 };
 const Snapshot = struct {
     schema_version: u32 = 1,
     listeners: []const Listener,
     routes: []const Route,
     backend_groups: []const Group,
+    conflicts: []const Conflict = &.{},
     control: ?Control = null,
     admin: ?Admin = null,
     probe: ?Probe = null,
@@ -85,6 +96,8 @@ pub fn compile(allocator: A, input: []const u8) ![]u8 {
     var listeners: std.ArrayList(Listener) = .empty;
     var routes: std.ArrayList(Route) = .empty;
     var groups: std.ArrayList(Group) = .empty;
+    var conflicts: std.ArrayList(Conflict) = .empty;
+    defer conflicts.deinit(allocator);
     defer {
         for (groups.items) |group| {
             allocator.free(group.name);
@@ -184,8 +197,8 @@ pub fn compile(allocator: A, input: []const u8) ![]u8 {
             }
             const listener_host = refs.str(gw_listener, "hostname", "*");
 
-            try compileRouteSet(allocator, refs, http_routes, gateways, false, gw_listener, services, slices, reference_grants, namespaces, &groups, &routes, selected_name, listener_host, gateway_host, gateway_ns, gateway_name, listener_name, refs.str(refs.get(gateway_class, "metadata") orelse .null, "name", ""));
-            try compileRouteSet(allocator, refs, grpc_routes, gateways, true, gw_listener, services, slices, reference_grants, namespaces, &groups, &routes, selected_name, listener_host, gateway_host, gateway_ns, gateway_name, listener_name, refs.str(refs.get(gateway_class, "metadata") orelse .null, "name", ""));
+            try compileRouteSet(allocator, refs, http_routes, gateways, false, gw_listener, services, slices, reference_grants, namespaces, &groups, &routes, &conflicts, selected_name, listener_host, gateway_host, gateway_ns, gateway_name, listener_name, refs.str(refs.get(gateway_class, "metadata") orelse .null, "name", ""));
+            try compileRouteSet(allocator, refs, grpc_routes, gateways, true, gw_listener, services, slices, reference_grants, namespaces, &groups, &routes, &conflicts, selected_name, listener_host, gateway_host, gateway_ns, gateway_name, listener_name, refs.str(refs.get(gateway_class, "metadata") orelse .null, "name", ""));
         }
     }
     if (listeners.items.len == 0) return error.NoSupportedGatewayListener;
@@ -219,6 +232,7 @@ pub fn compile(allocator: A, input: []const u8) ![]u8 {
         .listeners = listener_slice,
         .routes = route_slice,
         .backend_groups = group_slice,
+        .conflicts = conflicts.items,
         .control = if (refs.str(parsed.value, "control_socket", "").len != 0) .{ .socket = refs.str(parsed.value, "control_socket", "") } else null,
         .admin = if (refs.str(parsed.value, "admin_address", "").len != 0) .{ .address = refs.str(parsed.value, "admin_address", "") } else null,
         .probe = if (refs.str(parsed.value, "probe_address", "").len != 0) .{ .address = refs.str(parsed.value, "probe_address", "") } else null,
@@ -292,6 +306,7 @@ fn compileRouteSet(
     namespaces: []const std.json.Value,
     groups: *std.ArrayList(Group),
     output: *std.ArrayList(Route),
+    conflicts: *std.ArrayList(Conflict),
     listener_name: []const u8,
     listener_host: []const u8,
     gateway_host: []const u8,
@@ -304,9 +319,13 @@ fn compileRouteSet(
     const ordered_routes = try allocator.dupe(std.json.Value, route_objects);
     defer allocator.free(ordered_routes);
     std.mem.sort(std.json.Value, ordered_routes, {}, routePrecedes);
+    var sources: std.ArrayList(RouteSource) = .empty;
+    defer sources.deinit(allocator);
     for (ordered_routes) |route_obj| {
         const metadata = refs.get(route_obj, "metadata") orelse continue;
         const route_ns = refs.str(metadata, "namespace", "default");
+        const route_name = refs.str(metadata, "name", "");
+        const source = RouteSource{ .kind = route_kind, .namespace = route_ns, .name = route_name };
         const spec = refs.get(route_obj, "spec") orelse continue;
         if (!attached(refs, spec, route_ns, gateway_ns, gateway_name, section_name, listener, route_kind, namespaces)) continue;
         const hostnames = array(refs, spec, "hostnames");
@@ -329,7 +348,7 @@ fn compileRouteSet(
                 defer allocator.free(backends);
                 const matches = array(refs, rule, "matches");
                 if (matches.len == 0) {
-                    try appendRouteUnique(allocator, output, groups, .{ .listener = listener_name, .host = host, .path_prefix = "/", .grpc_route = grpc, .request_header_modifier = filters.request, .response_header_modifier = filters.response, .redirect = filters.redirect, .backends = try allocator.dupe(Backend, backends) });
+                    try appendRouteUnique(allocator, output, groups, conflicts, &sources, source, .{ .listener = listener_name, .host = host, .path_prefix = "/", .grpc_route = grpc, .request_header_modifier = filters.request, .response_header_modifier = filters.response, .redirect = filters.redirect, .backends = try allocator.dupe(Backend, backends) });
                     continue;
                 }
                 for (matches) |match| {
@@ -355,7 +374,7 @@ fn compileRouteSet(
                             .backends = try allocator.dupe(Backend, backends),
                         };
                         header_matches_owned = false;
-                        try appendRouteUnique(allocator, output, groups, candidate);
+                        try appendRouteUnique(allocator, output, groups, conflicts, &sources, source, candidate);
                         continue;
                     }
                     if (!hasOnlyFields(match, &.{ "path", "headers" })) continue;
@@ -373,11 +392,11 @@ fn compileRouteSet(
                     if (std.mem.eql(u8, kind, "PathPrefix")) {
                         const candidate = Route{ .listener = listener_name, .host = host, .path_prefix = value, .header_matches = header_matches, .request_header_modifier = filters.request, .response_header_modifier = filters.response, .redirect = filters.redirect, .backends = try allocator.dupe(Backend, backends) };
                         header_matches_owned = false;
-                        try appendRouteUnique(allocator, output, groups, candidate);
+                        try appendRouteUnique(allocator, output, groups, conflicts, &sources, source, candidate);
                     } else if (std.mem.eql(u8, kind, "Exact")) {
                         const candidate = Route{ .listener = listener_name, .host = host, .path_exact = value, .header_matches = header_matches, .request_header_modifier = filters.request, .response_header_modifier = filters.response, .redirect = filters.redirect, .backends = try allocator.dupe(Backend, backends) };
                         header_matches_owned = false;
-                    try appendRouteUnique(allocator, output, groups, candidate);
+                        try appendRouteUnique(allocator, output, groups, conflicts, &sources, source, candidate);
                     } else if (header_matches.len != 0) {
                         allocator.free(header_matches);
                         header_matches_owned = false;
@@ -506,28 +525,46 @@ fn routePrecedes(_: void, left: std.json.Value, right: std.json.Value) bool {
     return std.mem.lessThan(u8, valueString(left_metadata, "name", ""), valueString(right_metadata, "name", ""));
 }
 
-fn appendRouteUnique(allocator: A, output: *std.ArrayList(Route), groups: *std.ArrayList(Group), candidate: Route) !void {
+fn appendRouteUnique(
+    allocator: A,
+    output: *std.ArrayList(Route),
+    groups: *std.ArrayList(Group),
+    conflicts: *std.ArrayList(Conflict),
+    sources: *std.ArrayList(RouteSource),
+    source: RouteSource,
+    candidate: Route,
+) !void {
     errdefer {
         allocator.free(candidate.backends);
         if (candidate.header_matches.len != 0) allocator.free(candidate.header_matches);
     }
-    for (output.items) |existing| {
+    for (output.items, 0..) |existing, index| {
         if (!sameRouteMatch(existing, candidate)) continue;
         var same_backends = existing.backends.len == candidate.backends.len;
         if (same_backends) for (existing.backends, candidate.backends) |left, right| {
             if (!std.mem.eql(u8, left.group, right.group) or left.weight != right.weight) same_backends = false;
         };
-        if (same_backends) {
-            allocator.free(candidate.backends);
-            if (candidate.header_matches.len != 0) allocator.free(candidate.header_matches);
-            return;
+        if (!same_backends) {
+            // Equal matches keep the older route; surface the shadowed route to controller status.
+            const winner = sources.items[index];
+            try conflicts.append(allocator, .{
+                .route_kind = source.kind,
+                .namespace = source.namespace,
+                .name = source.name,
+                .winner_kind = winner.kind,
+                .winner_namespace = winner.namespace,
+                .winner_name = winner.name,
+            });
         }
         allocator.free(candidate.backends);
         if (candidate.header_matches.len != 0) allocator.free(candidate.header_matches);
-        pruneUnusedGroups(allocator, groups, output.items);
+        if (!same_backends) pruneUnusedGroups(allocator, groups, output.items);
         return;
     }
-    try output.append(allocator, candidate);
+    try output.ensureUnusedCapacity(allocator, 1);
+    try sources.ensureUnusedCapacity(allocator, 1);
+    output.appendAssumeCapacity(candidate);
+    sources.appendAssumeCapacity(source);
 }
 
 fn pruneUnusedGroups(allocator: A, groups: *std.ArrayList(Group), routes: []const Route) void {

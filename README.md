@@ -31,7 +31,10 @@ The separate `seimbang-controller` process translates Gateway, HTTPRoute,
 GRPCRoute, Service, EndpointSlice, authorized TLS Secret, and ReferenceGrant
 state into snapshots over a colocated Unix socket. It uses TLS-verified,
 bearer-authenticated Kubernetes API requests, list/watch recovery, and reports
-`Accepted`, `ResolvedRefs`, and `Programmed` route conditions. The Helm chart
+`Accepted`, `ResolvedRefs`, and `Programmed` route conditions. Equal HTTPRoute
+matches use deterministic oldest-`creationTimestamp` precedence (then namespace
+and name); the losing route is logged and reports `Programmed=False` with reason
+`RouteConflict`. The Helm chart
 deploys separate non-root proxy and controller containers and installs the
 Gateway API v1.6.0 Standard CRDs. Gateway API v1.6.0 HTTP and gRPC conformance
 passes on Kubernetes v1.32.5 with zero skips. Luncur/K3s fresh-install and

@@ -153,6 +153,28 @@ test "rollback content uses a newer generation" {
     try std.testing.expectEqualStrings("/", store.acquire().config.routes[0].path_prefix);
 }
 
+test "reload keeps endpoint eligibility for unchanged health-checked groups" {
+    const text =
+        \\{"listeners":[{"name":"web","address":"127.0.0.1:0"}],
+        \\"routes":[{"listener":"web","path_prefix":"/","backends":[{"group":"origin"}]}],
+        \\"backend_groups":[{"name":"origin","endpoints":["127.0.0.1:1"],"health":{"path":"/","interval_ms":1000}}]}
+    ;
+    var store = snapshots.Store.init(allocator, io, try makeSnapshot(text, 1));
+    defer store.deinit();
+    const first = store.acquire();
+    first.registry.setConfigured(0, 0, true);
+    first.registry.markSuccess(0, 0);
+    first.registry.tick(1000);
+    store.release(first);
+
+    const next = try makeSnapshot(text, 2);
+    try std.testing.expectEqual(@as(u64, 2), store.apply(next).applied);
+    const reloaded = store.acquire();
+    defer store.release(reloaded);
+    reloaded.registry.tick(1000);
+    try std.testing.expect(reloaded.registry.eligibleEndpoint(0, 0));
+}
+
 test "a pinned snapshot survives its generation being replaced" {
     const text_a = try configText(1, "/");
     defer allocator.free(text_a);

@@ -492,7 +492,7 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
     defer selection.deinit(ctx.allocator);
 
     var first_request = true;
-    while (ctx.running.load(.acquire)) {
+    request_loop: while (ctx.running.load(.acquire)) {
         const header_timeout = ms(ctx.header_timeout_ms);
         const request_timeout = if (first_request) header_timeout else ms(ctx.idle_timeout_ms);
 
@@ -513,7 +513,7 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
         if (!route.validPathEncoding(req.path)) {
             client.sendSimple(400, "Bad Request", "malformed path encoding\n", req.keep_alive, header_timeout);
             if (!req.keep_alive) return;
-            continue;
+            continue :request_loop;
         }
         var host_buf: [256]u8 = undefined;
         const host = normalizeHost(req.host, &host_buf) orelse {
@@ -526,7 +526,7 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
         const route_id = snap.table.match(listener_index, .{ .host = host, .path = req.path, .headers = header_keys[0..req.headers.len] }) orelse {
             client.sendSimple(404, "Not Found", "no route\n", req.keep_alive, header_timeout);
             if (!req.keep_alive) return;
-            continue;
+            continue :request_loop;
         };
         const selected_route = snap.config.routes[route_id];
         if (selected_route.redirect) |redirect| {
@@ -539,7 +539,7 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
             client.sendRedirect(redirect.status_code, location, req.keep_alive, header_timeout);
             _ = ctx.counters.onResponse(redirect.status_code);
             if (!req.keep_alive) return;
-            continue;
+            continue :request_loop;
         }
         var request_header_arena = std.heap.ArenaAllocator.init(ctx.allocator);
         defer request_header_arena.deinit();
@@ -547,7 +547,7 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
             http1.applyHeaderModifier(request_header_arena.allocator(), req.headers, modifier) catch {
                 client.sendSimple(431, "Request Header Fields Too Large", "request header modifier exceeded limits\n", req.keep_alive, header_timeout);
                 if (!req.keep_alive) return;
-                continue;
+                continue :request_loop;
             }
         else
             req.headers;
@@ -556,7 +556,7 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
         selection.bind(ctx.allocator, snap.generation, snap.config.groups.len) catch {
             client.sendSimple(503, "Service Unavailable", "selection capacity\n", req.keep_alive, header_timeout);
             if (!req.keep_alive) return;
-            continue;
+            continue :request_loop;
         };
         const ref: route.EndpointRef = switch (route.select(&selection, snap.config.groups, selected_route.backends, &snap.registry, nowNs(io))) {
             .endpoint => |ep| ep,
@@ -564,7 +564,7 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
                 const status: u16 = if (selected_route.backends.len == 0) 500 else 503;
                 client.sendSimple(status, if (status == 500) "Internal Server Error" else "Service Unavailable", "no eligible endpoint\n", req.keep_alive, header_timeout);
                 if (!req.keep_alive) return;
-                continue;
+                continue :request_loop;
             },
         };
         const group = snap.config.groups[ref.group];
@@ -580,113 +580,139 @@ fn handleClient(ctx: *Ctx, listener_index: usize, stream: net.Stream) Io.Cancela
         var key = upstream.keyFor(group.name, endpoint);
         if (policy != null) key = upstream.scopedToGeneration(key, snap.generation);
 
-        var maybe_conn: ?*upstream.Connection = null;
-        var reusable = false;
-        defer if (maybe_conn) |c| ctx.pools.release(key, c, reusable);
-        switch (ctx.pools.acquire(key)) {
-            .connection => |c| maybe_conn = c,
-            .capacity => {
-                client.sendSimple(503, "Service Unavailable", "upstream capacity\n", req.keep_alive, header_timeout);
-                if (!req.keep_alive) return;
-                continue;
-            },
-            .dial => {
-                maybe_conn = upstream.dial(ctx.allocator, io, endpoint, limits.connect_timeout_ms, policy, linux) catch |err| {
-                    ctx.pools.dialFailed(key);
-                    snap.registry.markFailure(ref.group, ref.endpoint, nowNs(io));
-                    _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
-                    if (err == error.Timeout) {
-                        client.sendSimple(504, "Gateway Timeout", "upstream connect timeout\n", req.keep_alive, header_timeout);
-                    } else {
-                        client.sendSimple(502, "Bad Gateway", "upstream connect failed\n", req.keep_alive, header_timeout);
-                    }
+        // A stale idle socket may fail before any response. Retry safe requests
+        // once on a fresh connection instead of marking the healthy endpoint failed.
+        const idempotent = std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "HEAD") or
+            std.mem.eql(u8, req.method, "OPTIONS") or std.mem.eql(u8, req.method, "TRACE") or
+            std.mem.eql(u8, req.method, "PUT") or std.mem.eql(u8, req.method, "DELETE");
+        const retryable = idempotent and !req.chunked and req.content_length == null;
+        var retry_remaining: u8 = if (retryable) 1 else 0;
+        send_loop: while (true) {
+            var maybe_conn: ?*upstream.Connection = null;
+            var reusable = false;
+            defer if (maybe_conn) |c| ctx.pools.release(key, c, reusable);
+            var used_pooled = false;
+            switch (ctx.pools.acquire(key)) {
+                .connection => |c| {
+                    maybe_conn = c;
+                    used_pooled = true;
+                },
+                .capacity => {
+                    client.sendSimple(503, "Service Unavailable", "upstream capacity\n", req.keep_alive, header_timeout);
                     if (!req.keep_alive) return;
-                    continue;
-                };
-            },
-        }
-        const conn = maybe_conn.?;
-        var peer_buf: [64]u8 = undefined;
-        const peer = peerText(stream, &peer_buf);
-        http1.writeRequestHead(&conn.conn, req.method, req.target, request_headers, peer, if (client.transport == null) "http" else "https", upgrade_protocol, header_timeout) catch {
-            upstreamFailed(ctx, snap, ref, &client, 502, "upstream write failed\n", header_timeout);
-            return;
-        };
-
-        if (req.chunked) {
-            client.pumpChunked(&conn.conn, header_timeout) catch {
-                upstreamFailed(ctx, snap, ref, &client, 502, "request body failed\n", header_timeout);
-                return;
-            };
-        } else if (req.content_length) |n| {
-            client.pumpExact(&conn.conn, n, header_timeout) catch {
-                upstreamFailed(ctx, snap, ref, &client, 502, "request body failed\n", header_timeout);
-                return;
-            };
-        }
-        var resp: http1.Response = undefined;
-        while (true) {
-            const response_timeout: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(limits.stream_idle_timeout_ms), .clock = .awake } };
-            resp = conn.conn.readResponse(response_timeout) catch |err| {
-                if (err == error.Timeout) {
-                    upstreamFailed(ctx, snap, ref, &client, 504, "upstream timeout\n", header_timeout);
-                } else {
-                    upstreamFailed(ctx, snap, ref, &client, 502, "upstream response failed\n", header_timeout);
-                }
-                return;
-            };
-            if (resp.status == 101) {
-                const response_upgrade = http1.upgradeProtocol(resp.headers);
-                if (upgrade_protocol == null or response_upgrade == null or !std.ascii.eqlIgnoreCase(upgrade_protocol.?, response_upgrade.?)) {
-                    _ = ctx.counters.onResponse(502);
-                    client.sendSimple(502, "Bad Gateway", "invalid upstream upgrade\n", false, header_timeout);
-                    return;
-                }
+                    continue :request_loop;
+                },
+                .dial => {
+                    maybe_conn = upstream.dial(ctx.allocator, io, endpoint, limits.connect_timeout_ms, policy, linux) catch |err| {
+                        ctx.pools.dialFailed(key);
+                        snap.registry.markFailure(ref.group, ref.endpoint, nowNs(io));
+                        _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
+                        if (err == error.Timeout) {
+                            client.sendSimple(504, "Gateway Timeout", "upstream connect timeout\n", req.keep_alive, header_timeout);
+                        } else {
+                            client.sendSimple(502, "Bad Gateway", "upstream connect failed\n", req.keep_alive, header_timeout);
+                        }
+                        if (!req.keep_alive) return;
+                        continue :request_loop;
+                    };
+                },
             }
-            var response_header_arena = std.heap.ArenaAllocator.init(ctx.allocator);
-            const response_headers: []const http1.Header = if (selected_route.response_header_modifier) |modifier|
-                http1.applyHeaderModifier(response_header_arena.allocator(), resp.headers, modifier) catch {
+            const conn = maybe_conn.?;
+            var peer_buf: [64]u8 = undefined;
+            const peer = peerText(stream, &peer_buf);
+            http1.writeRequestHead(&conn.conn, req.method, req.target, request_headers, peer, if (client.transport == null) "http" else "https", upgrade_protocol, header_timeout) catch |err| {
+                if (used_pooled and retry_remaining > 0 and err != error.Timeout) {
+                    retry_remaining -= 1;
+                    _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
+                    continue :send_loop;
+                }
+                upstreamFailed(ctx, snap, ref, &client, 502, "upstream write failed\n", header_timeout, !used_pooled);
+                return;
+            };
+
+            if (req.chunked) {
+                client.pumpChunked(&conn.conn, header_timeout) catch |err| {
+                    upstreamFailed(ctx, snap, ref, &client, 502, "request body failed\n", header_timeout, !used_pooled and err == error.WriteFailed);
+                    return;
+                };
+            } else if (req.content_length) |n| {
+                client.pumpExact(&conn.conn, n, header_timeout) catch |err| {
+                    upstreamFailed(ctx, snap, ref, &client, 502, "request body failed\n", header_timeout, !used_pooled and err == error.WriteFailed);
+                    return;
+                };
+            }
+            var resp: http1.Response = undefined;
+            var response_started = false;
+            while (true) {
+                const response_timeout: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(limits.stream_idle_timeout_ms), .clock = .awake } };
+                resp = conn.conn.readResponse(response_timeout) catch |err| {
+                    if (!response_started and used_pooled and retry_remaining > 0 and err != error.Timeout) {
+                        retry_remaining -= 1;
+                        _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
+                        continue :send_loop;
+                    }
+                    if (err == error.Timeout) {
+                        upstreamFailed(ctx, snap, ref, &client, 504, "upstream timeout\n", header_timeout, !used_pooled);
+                    } else {
+                        upstreamFailed(ctx, snap, ref, &client, 502, "upstream response failed\n", header_timeout, !used_pooled);
+                    }
+                    return;
+                };
+                if (resp.status == 101) {
+                    const response_upgrade = http1.upgradeProtocol(resp.headers);
+                    if (upgrade_protocol == null or response_upgrade == null or !std.ascii.eqlIgnoreCase(upgrade_protocol.?, response_upgrade.?)) {
+                        _ = ctx.counters.onResponse(502);
+                        client.sendSimple(502, "Bad Gateway", "invalid upstream upgrade\n", false, header_timeout);
+                        return;
+                    }
+                }
+                var response_header_arena = std.heap.ArenaAllocator.init(ctx.allocator);
+                const response_headers: []const http1.Header = if (selected_route.response_header_modifier) |modifier|
+                    http1.applyHeaderModifier(response_header_arena.allocator(), resp.headers, modifier) catch {
+                        response_header_arena.deinit();
+                        upstreamFailed(ctx, snap, ref, &client, 502, "upstream header modifier exceeded limits\n", header_timeout, false);
+                        return;
+                    }
+                else
+                    resp.headers;
+                http1.writeFilteredHead(&client, resp.status_line, response_headers, "", resp.upgrade, header_timeout) catch {
                     response_header_arena.deinit();
-                    upstreamFailed(ctx, snap, ref, &client, 502, "upstream header modifier exceeded limits\n", header_timeout);
+                    return;
+                };
+                response_header_arena.deinit();
+                response_started = true;
+                _ = ctx.counters.onResponse(resp.status);
+                if (resp.status == 101) {
+                    websocketPump(io, &client, &conn.conn, limits.stream_idle_timeout_ms);
                     return;
                 }
-            else
-                resp.headers;
-            http1.writeFilteredHead(&client, resp.status_line, response_headers, "", resp.upgrade, header_timeout) catch {
-                response_header_arena.deinit();
-                return;
-            };
-            response_header_arena.deinit();
-            _ = ctx.counters.onResponse(resp.status);
-            if (resp.status == 101) {
-                websocketPump(io, &client, &conn.conn, limits.stream_idle_timeout_ms);
-                return;
+                if (resp.status < 200) continue;
+                break;
             }
-            if (resp.status < 200) continue;
-            break;
-        }
 
-        const bodyless = std.mem.eql(u8, req.method, "HEAD") or resp.status == 204 or resp.status == 304;
-        if (!bodyless) {
-            const body_timeout: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(limits.stream_idle_timeout_ms), .clock = .awake } };
-            if (resp.chunked) {
-                conn.conn.pumpChunked(&client, body_timeout) catch {
-                    _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
+            const bodyless = std.mem.eql(u8, req.method, "HEAD") or resp.status == 204 or resp.status == 304;
+            if (!bodyless) {
+                const body_timeout: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(limits.stream_idle_timeout_ms), .clock = .awake } };
+                if (resp.chunked) {
+                    conn.conn.pumpChunked(&client, body_timeout) catch {
+                        _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
+                        return;
+                    };
+                    reusable = resp.keep_alive;
+                } else if (resp.content_length) |n| {
+                    conn.conn.pumpExact(&client, n, body_timeout) catch {
+                        _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
+                        return;
+                    };
+                    reusable = resp.keep_alive;
+                } else {
+                    conn.conn.pumpUntilClose(&client, body_timeout) catch {};
                     return;
-                };
-                reusable = resp.keep_alive;
-            } else if (resp.content_length) |n| {
-                conn.conn.pumpExact(&client, n, body_timeout) catch {
-                    _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
-                    return;
-                };
-                reusable = resp.keep_alive;
+                }
             } else {
-                conn.conn.pumpUntilClose(&client, body_timeout) catch {};
-                return;
+                reusable = resp.keep_alive;
             }
-        } else {
-            reusable = resp.keep_alive;
+            break;
         }
         if (!req.keep_alive) return;
     }
@@ -911,8 +937,8 @@ fn watchHttp2Drain(ctx: *Ctx, link: *http2.Link) void {
     link.startDrain() catch {};
 }
 
-fn upstreamFailed(ctx: *Ctx, snap: *config_store.Snapshot, ref: route.EndpointRef, client: *http1.Conn, status: u16, body: []const u8, timeout: Io.Timeout) void {
-    snap.registry.markFailure(ref.group, ref.endpoint, nowNs(ctx.io));
+fn upstreamFailed(ctx: *Ctx, snap: *config_store.Snapshot, ref: route.EndpointRef, client: *http1.Conn, status: u16, body: []const u8, timeout: Io.Timeout, mark_failure: bool) void {
+    if (mark_failure) snap.registry.markFailure(ref.group, ref.endpoint, nowNs(ctx.io));
     _ = ctx.counters.upstream_failures.fetchAdd(1, .monotonic);
     switch (status) {
         504 => client.sendSimple(504, "Gateway Timeout", body, false, timeout),

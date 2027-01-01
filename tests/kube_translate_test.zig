@@ -49,23 +49,37 @@ test "identical routes on separate Gateways sharing one listener deduplicate" {
     try std.testing.expectEqual(@as(usize, 1), cfg.groups.len);
 }
 
-test "overlapping Gateway API matches keep oldest route precedence" {
-    const input =
-        \\{"gateway_class":{"metadata":{"name":"seimbang"},"spec":{"controllerName":"seimbang.io/gateway-controller"}},
-        \\"gateways":[{"metadata":{"namespace":"edge","name":"public"},"spec":{"gatewayClassName":"seimbang","listeners":[{"name":"http","port":80,"protocol":"HTTP","allowedRoutes":{"namespaces":{"from":"All"}}}]}}],
-        \\"http_routes":[
-        \\{"metadata":{"namespace":"apps","name":"newer","creationTimestamp":"2026-12-08T10:00:00Z"},"spec":{"parentRefs":[{"namespace":"edge","name":"public","sectionName":"http"}],"rules":[{"backendRefs":[{"name":"api-v2","port":8080}]}]}},
-        \\{"metadata":{"namespace":"apps","name":"older","creationTimestamp":"2026-12-08T09:00:00Z"},"spec":{"parentRefs":[{"namespace":"edge","name":"public","sectionName":"http"}],"rules":[{"backendRefs":[{"name":"api-v1","port":8080}]}]}}],
-        \\"grpc_routes":[],"services":[{"metadata":{"namespace":"apps","name":"api-v1"},"spec":{"ports":[{"port":8080,"targetPort":9001}]}},{"metadata":{"namespace":"apps","name":"api-v2"},"spec":{"ports":[{"port":8080,"targetPort":9002}]}}],
-        \\"endpoint_slices":[{"metadata":{"namespace":"apps","labels":{"kubernetes.io/service-name":"api-v1"}},"ports":[{"port":9001}],"endpoints":[{"addresses":["10.0.0.11"],"conditions":{"ready":true}}]},{"metadata":{"namespace":"apps","labels":{"kubernetes.io/service-name":"api-v2"}},"ports":[{"port":9002}],"endpoints":[{"addresses":["10.0.0.12"],"conditions":{"ready":true}}]}],
-        \\"reference_grants":[],"fallback_listeners":[{"name":"public-http","address":"0.0.0.0:8080"}]}
+test "equal Gateway API matches keep oldest precedence and report the shadowed route" {
+    const older =
+        \\{"metadata":{"namespace":"apps","name":"older","creationTimestamp":"2026-12-08T09:00:00Z"},"spec":{"parentRefs":[{"namespace":"edge","name":"public","sectionName":"http"}],"rules":[{"backendRefs":[{"name":"api-v1","port":8080}]}]}}
     ;
-    const output = try translate.compile(std.testing.allocator, input);
-    defer std.testing.allocator.free(output);
-    var cfg = try @import("seimbang").config.parseManaged(std.testing.allocator, output);
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(usize, 1), cfg.routes.len);
-    try std.testing.expectEqualStrings("apps_api-v1_8080", cfg.routes[0].backends[0].group);
+    const newer =
+        \\{"metadata":{"namespace":"apps","name":"newer","creationTimestamp":"2026-12-08T10:00:00Z"},"spec":{"parentRefs":[{"namespace":"edge","name":"public","sectionName":"http"}],"rules":[{"backendRefs":[{"name":"api-v2","port":8080}]}]}}
+    ;
+    const orders = [_][2][]const u8{ .{ newer, older }, .{ older, newer } };
+    for (orders) |order| {
+        const input = try std.fmt.allocPrint(std.testing.allocator,
+            \\{{"gateway_class":{{"metadata":{{"name":"seimbang"}},"spec":{{"controllerName":"seimbang.io/gateway-controller"}}}},
+            \\"gateways":[{{"metadata":{{"namespace":"edge","name":"public"}},"spec":{{"gatewayClassName":"seimbang","listeners":[{{"name":"http","port":80,"protocol":"HTTP","allowedRoutes":{{"namespaces":{{"from":"All"}}}}}}]}}}}],
+            \\"http_routes":[{s},{s}],
+            \\"grpc_routes":[],"services":[{{"metadata":{{"namespace":"apps","name":"api-v1"}},"spec":{{"ports":[{{"port":8080,"targetPort":9001}}]}}}},{{"metadata":{{"namespace":"apps","name":"api-v2"}},"spec":{{"ports":[{{"port":8080,"targetPort":9002}}]}}}}],
+            \\"endpoint_slices":[{{"metadata":{{"namespace":"apps","labels":{{"kubernetes.io/service-name":"api-v1"}}}},"ports":[{{"port":9001}}],"endpoints":[{{"addresses":["10.0.0.11"],"conditions":{{"ready":true}}}}]}},{{"metadata":{{"namespace":"apps","labels":{{"kubernetes.io/service-name":"api-v2"}}}},"ports":[{{"port":9002}}],"endpoints":[{{"addresses":["10.0.0.12"],"conditions":{{"ready":true}}}}]}}],
+            \\"reference_grants":[],"fallback_listeners":[{{"name":"public-http","address":"0.0.0.0:8080"}}]}}
+        , .{ order[0], order[1] });
+        defer std.testing.allocator.free(input);
+        const output = try translate.compile(std.testing.allocator, input);
+        defer std.testing.allocator.free(output);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, output, .{});
+        defer parsed.deinit();
+        const conflicts = parsed.value.object.get("conflicts").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), conflicts.len);
+        try std.testing.expectEqualStrings("newer", conflicts[0].object.get("name").?.string);
+        try std.testing.expectEqualStrings("older", conflicts[0].object.get("winner_name").?.string);
+        var cfg = try @import("seimbang").config.parseManaged(std.testing.allocator, output);
+        defer cfg.deinit();
+        try std.testing.expectEqual(@as(usize, 1), cfg.routes.len);
+        try std.testing.expectEqualStrings("apps_api-v1_8080", cfg.routes[0].backends[0].group);
+    }
 }
 
 test "generic GRPCRoute stays distinct from HTTP catchall" {
